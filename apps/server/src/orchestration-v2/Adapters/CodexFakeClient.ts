@@ -3,6 +3,7 @@ import * as CodexError from "effect-codex-app-server/errors";
 import * as Cause from "effect/Cause";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as FiberSet from "effect/FiberSet";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
@@ -594,9 +595,19 @@ export const makeFakeCodexClient = Effect.fn("CodexFakeClient.make")(function* (
     Effect.suspend(() => {
       recordedRequests.push({ method, params });
       const fallback = () => defaultHandleRequest(method, params);
-      return options.onRequest
+      const answer = options.onRequest
         ? options.onRequest(method, params, controller, fallback)
         : fallback();
+      // An answer, an error too, is a message the client read.
+      return answer.pipe(
+        Effect.onExit((exit) =>
+          Effect.sync(() => {
+            if (!(Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause))) {
+              inboundMessages += 1;
+            }
+          }),
+        ),
+      );
     });
 
   const dispatchNotify = (

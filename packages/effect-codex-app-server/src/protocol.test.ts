@@ -421,6 +421,8 @@ it.layer(NodeServices.layer)("effect-codex-app-server protocol", (it) => {
       yield* Deferred.await(approvalStarted);
       yield* Deferred.await(notificationReceived);
       assert.deepEqual(yield* Fiber.join(pendingRequest), { threadId: "thread-1" });
+      // A response counts too: it is what shows that a quiet app-server still answers.
+      assert.equal((yield* transport.inbound).messages, 3);
 
       yield* Deferred.succeed(approvalDecision, { decision: "accept" });
       assert.deepEqual(yield* decodeJson(yield* Queue.take(output)), {
