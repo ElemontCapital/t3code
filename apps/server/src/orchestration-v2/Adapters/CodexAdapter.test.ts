@@ -75,6 +75,7 @@ import {
   codexRpcError,
   codexTransportError,
   makeFakeCodexClient,
+  type FakeCodexClientController,
   type FakeCodexClientOptions,
 } from "./CodexFakeClient.ts";
 
@@ -984,36 +985,87 @@ describe("CodexAdapter session lifecycle & initialize", () => {
       }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
   );
 
-  // regression: one slow request on a busy shared app-server ended every thread's turn
-  it.effect("fails only the thread/start a still-sending app-server never answers", () =>
+  /** Passes time while the fake app-server keeps sending, as a busy one does. */
+  const passBusyTime = (controller: FakeCodexClientController, seconds: number) =>
     Effect.gen(function* () {
-      const sent = yield* Deferred.make<void>();
-      let unanswered = true;
-      const { harness, controller } = yield* openCodexHarness({
-        scenario: "thread-start-unanswered-busy",
-        ensureThread: false,
-        client: {
-          onRequest: (method, _params, _ctrl, fallback) => {
-            if (method !== "thread/start" || !unanswered) return fallback();
-            unanswered = false;
-            return Deferred.succeed(sent, undefined).pipe(Effect.andThen(Effect.never));
-          },
-        },
-      });
-      const ensured = yield* harness
-        .ensureThread({ threadId: ThreadId.make("thread-unanswered") })
-        .pipe(Effect.exit, Effect.forkChild({ startImmediately: true }));
-      yield* Deferred.await(sent);
-      yield* TestClock.adjust("100 seconds");
-      yield* controller.emitNotification("thread/status/changed", {
-        threadId: "another-thread",
-        status: { type: "idle" },
-      });
-      yield* TestClock.adjust("20 seconds");
+      for (let passed = 0; passed < seconds; passed += 30) {
+        yield* TestClock.adjust("30 seconds");
+        yield* controller.emitNotification("thread/status/changed", {
+          threadId: "another-thread",
+          status: { type: "idle" },
+        });
+      }
+    });
 
-      assert.isTrue(failedOnDeadline(yield* Fiber.join(ensured)));
-      yield* harness.ensureThread({ threadId: ThreadId.make("thread-next") });
-    }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
+  // regression: one slow request on a busy shared app-server ended every thread's turn
+  it.effect.each(["busy", "quiet"] as const)(
+    "waits past the deadline for a turn/start a %s app-server answers late",
+    (activity) =>
+      Effect.gen(function* () {
+        const sent = yield* Deferred.make<void>();
+        const answer = yield* Deferred.make<void>();
+        let probe: Effect.Effect<void, CodexError.CodexAppServerError> = Effect.void;
+        const { thread, controller } = yield* openCodexHarness({
+          scenario: `turn-start-late-${activity}`,
+          client: {
+            onRequest: (method, _params, ctrl, fallback) => {
+              // A quiet app-server, running only quiet tools, still answers what it is asked.
+              if (method === "configRequirements/read" && activity === "quiet") {
+                probe = ctrl.emitNotification("thread/status/changed", {
+                  threadId: "another-thread",
+                  status: { type: "idle" },
+                });
+                return probe.pipe(Effect.andThen(fallback()));
+              }
+              return method === "turn/start"
+                ? Deferred.succeed(sent, undefined).pipe(
+                    Effect.andThen(Deferred.await(answer)),
+                    Effect.andThen(fallback()),
+                  )
+                : fallback();
+            },
+          },
+        });
+        const turn = yield* thread.turn("Hello").pipe(Effect.forkChild({ startImmediately: true }));
+        yield* Deferred.await(sent);
+        yield* activity === "busy" ? passBusyTime(controller, 300) : TestClock.adjust("5 minutes");
+        yield* Deferred.succeed(answer, undefined);
+
+        const { terminal } = yield* Fiber.join(turn);
+        assert.equal(terminal.status, "completed");
+      }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
+  );
+
+  it.effect.each(["streaming", "stuck in a handler"] as const)(
+    "retires an app-server that stays %s without answering a turn/start",
+    (state) =>
+      Effect.gen(function* () {
+        const sent = yield* Deferred.make<void>();
+        const { harness, thread, controller } = yield* openCodexHarness({
+          scenario: `turn-start-limit-${state}`,
+          client: {
+            handling: () => (state === "stuck in a handler" ? "item/completed" : undefined),
+            onRequest: (method, _params, _ctrl, fallback) =>
+              method === "turn/start"
+                ? Deferred.succeed(sent, undefined).pipe(Effect.andThen(Effect.never))
+                : fallback(),
+          },
+        });
+        const outcome = yield* thread
+          .startTurn("Hello")
+          .pipe(Effect.exit, Effect.forkChild({ startImmediately: true }));
+        yield* Deferred.await(sent);
+        const pass = (seconds: number) =>
+          state === "streaming"
+            ? passBusyTime(controller, seconds)
+            : TestClock.adjust(`${seconds} seconds`);
+
+        yield* pass(540);
+        assert.isUndefined(outcome.pollUnsafe());
+        yield* pass(90);
+        assert.isTrue(failedOnDeadline(yield* Fiber.join(outcome)));
+        assert.isTrue(Exit.isFailure(yield* harness.awaitStreamExit()));
+      }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
   );
 
   it.effect("runs a turn whose config/read a still-sending app-server never answers", () =>
@@ -1031,51 +1083,10 @@ describe("CodexAdapter session lifecycle & initialize", () => {
       });
       const turn = yield* thread.turn("Hello").pipe(Effect.forkChild({ startImmediately: true }));
       yield* Deferred.await(sent);
-      yield* TestClock.adjust("100 seconds");
-      yield* controller.emitNotification("thread/status/changed", {
-        threadId: "another-thread",
-        status: { type: "idle" },
-      });
-      yield* TestClock.adjust("20 seconds");
+      yield* passBusyTime(controller, 150);
 
       const { terminal } = yield* Fiber.join(turn);
       assert.equal(terminal.status, "completed");
-    }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
-  );
-
-  it.effect("interrupts a turn that starts after its unanswered turn/start failed", () =>
-    Effect.gen(function* () {
-      const sent = yield* Deferred.make<void>();
-      const { thread, controller, nativeThreadId } = yield* openCodexHarness({
-        scenario: "turn-start-unanswered-busy",
-        client: {
-          onRequest: (method, _params, _ctrl, fallback) =>
-            method === "turn/start"
-              ? Deferred.succeed(sent, undefined).pipe(Effect.andThen(Effect.never))
-              : fallback(),
-        },
-      });
-      const outcome = yield* thread
-        .startTurn("Hello")
-        .pipe(Effect.exit, Effect.forkChild({ startImmediately: true }));
-      yield* Deferred.await(sent);
-      yield* TestClock.adjust("100 seconds");
-      yield* controller.emitNotification("thread/status/changed", {
-        threadId: "another-thread",
-        status: { type: "idle" },
-      });
-      yield* TestClock.adjust("20 seconds");
-      assert.isTrue(failedOnDeadline(yield* Fiber.join(outcome)));
-
-      yield* controller.emitNotification("turn/started", {
-        threadId: nativeThreadId(),
-        turn: { id: "late-turn", status: "inProgress", items: [], startedAt: 1 },
-      });
-      yield* TestClock.adjust("1 second");
-      assert.deepEqual(
-        controller.requests().find((request) => request.method === "turn/interrupt")?.params,
-        { threadId: nativeThreadId(), turnId: "late-turn" },
-      );
     }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
   );
 });

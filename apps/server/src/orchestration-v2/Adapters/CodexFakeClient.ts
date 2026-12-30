@@ -49,6 +49,8 @@ export interface FakeCodexClientOptions {
     controller: FakeCodexClientController,
     defaultHandle: () => Effect.Effect<unknown, CodexError.CodexAppServerError>,
   ) => Effect.Effect<unknown, CodexError.CodexAppServerError>;
+  /** The notification whose handler the client's reader is inside. */
+  readonly handling?: () => string | undefined;
   readonly onNotify?: (
     method: string,
     params: unknown,
@@ -616,7 +618,7 @@ export const makeFakeCodexClient = Effect.fn("CodexFakeClient.make")(function* (
       respondError: () => Effect.void,
     },
     awaitTermination: Deferred.await(termination),
-    inbound: Effect.sync(() => ({ messages: inboundMessages, handling: undefined })),
+    inbound: Effect.sync(() => ({ messages: inboundMessages, handling: options.handling?.() })),
     request: ((method, payload) =>
       dispatchRequest(method, payload)) as CodexClient.CodexAppServerClient["Service"]["request"],
     notify: (method, payload) => dispatchNotify(method, payload),
