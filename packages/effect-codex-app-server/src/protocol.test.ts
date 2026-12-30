@@ -517,6 +517,20 @@ it.layer(NodeServices.layer)("effect-codex-app-server protocol", (it) => {
     }),
   );
 
+  // Codex has no cancel, so a request given up on stays with it.
+  it.effect("sends nothing when the caller of a pending request is interrupted", () =>
+    Effect.gen(function* () {
+      const { stdio, output } = yield* makeInMemoryStdio();
+      const transport = yield* CodexProtocol.makeCodexAppServerPatchedProtocol({ stdio });
+      const sent = Queue.take(output).pipe(Effect.flatMap(decodeJson));
+      const first = yield* transport.request("thread/loaded/list", {}).pipe(Effect.forkScoped);
+      assert.deepInclude(yield* sent, { method: "thread/loaded/list" });
+      yield* Fiber.interrupt(first);
+      yield* transport.request("thread/read", {}).pipe(Effect.forkScoped);
+      assert.deepInclude(yield* sent, { method: "thread/read" });
+    }),
+  );
+
   it.effect("fails pending requests before interrupted handler cleanup completes", () =>
     Effect.gen(function* () {
       const { stdio, input, output } = yield* makeInMemoryStdio();

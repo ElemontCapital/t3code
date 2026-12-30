@@ -2213,7 +2213,13 @@ function codexUserMcpServers(
 }
 
 const decodeCodexResumeMetadata = Schema.decodeUnknownEffect(
-  Schema.Struct({ thread: Schema.Struct({ id: Schema.String, updatedAt: Schema.Number }) }),
+  Schema.Struct({
+    thread: Schema.Struct({
+      id: Schema.String,
+      updatedAt: Schema.Number,
+      status: Schema.optional(Schema.Struct({ type: Schema.String })),
+    }),
+  }),
 );
 
 const CodexChildSelection = Schema.Struct({
@@ -2970,7 +2976,9 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
             yield* Effect.sleep(CODEX_APP_SERVER_READ_GRACE);
             after = yield* read;
           }
-          // An unanswered probe is not kept: the next window sends its own.
+          // An unanswered probe is not kept: the next window sends its own. Codex has no way to
+          // cancel a request, so one it never answers stays with it; that costs at most one a
+          // minute for each overdue request.
           yield* Fiber.interrupt(probe);
           return {
             silent: after.none && after.handling === undefined,
@@ -3038,11 +3046,12 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               method,
               within: `${waited / toMillis("1 minute")} minutes`,
             });
+            const minutes = waited / toMillis("1 minute");
             // Right after the decision, so no new work can slip in between.
             if (retire) yield* retireAppServer(error);
             // A request can stay unanswered for as long as other work keeps the app-server, so
-            // past the limit only every tenth check is logged, and the one that restarts.
-            if (retire || window <= windowsPastLimit || window % 10 === 0) {
+            // past the limit only every tenth minute is logged, and the check that restarts.
+            if (retire || window <= windowsPastLimit || minutes % 10 === 0) {
               yield* Effect.logWarning("orchestration-v2.codex-app-server-request-unanswered", {
                 providerSessionId: input.providerSessionId,
                 method,
@@ -3056,6 +3065,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
             if (!retire && overdue && callerStopped()) yield* release;
             if (!retire && !readOnly && !(overdue && !callerStopped())) continue;
             if (!retire && !readOnly && expire !== undefined) {
+              yield* release;
               yield* expire(error);
               continue;
             }
@@ -3064,6 +3074,8 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
         });
         // A session with a request still waiting for Codex is not idle.
         let requestsAwaitingAnswer = 0;
+        // The requests Codex has not answered that it queues a thread behind.
+        const unanswered = new Set<{ readonly threadId: string; readonly since: number }>();
         const raceAppServerDeadline =
           (
             method: string,
@@ -3073,32 +3085,41 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
             expire?: (error: CodexAppServerUnresponsiveError) => Effect.Effect<unknown>,
           ) =>
           <A, E, R>(effect: Effect.Effect<A, E, R>) =>
-            Effect.flatMap(stallMarker, (marker) => {
-              let counted = false;
-              const uncount = Effect.sync(() => {
-                if (counted) requestsAwaitingAnswer--;
-                counted = false;
-              });
-              return Effect.acquireUseRelease(
-                Effect.sync(() => {
-                  counted = true;
-                  requestsAwaitingAnswer++;
-                }),
-                () =>
-                  Effect.raceFirst(
-                    effect,
-                    unansweredRequest(
-                      method,
-                      readOnly,
-                      callerStopped,
-                      uncount.pipe(Effect.andThen(release)),
-                      marker,
-                      expire,
+            Effect.flatMap(
+              Effect.all([stallMarker, Clock.currentTimeMillis]),
+              ([marker, since]) => {
+                let counted = false;
+                const threadId = readOnly ? undefined : marker.operation?.threadId;
+                const sent = threadId == null ? undefined : { threadId, since };
+                const uncount = Effect.sync(() => {
+                  if (counted) requestsAwaitingAnswer--;
+                  counted = false;
+                });
+                return Effect.acquireUseRelease(
+                  Effect.sync(() => {
+                    counted = true;
+                    requestsAwaitingAnswer++;
+                    if (sent !== undefined) unanswered.add(sent);
+                  }),
+                  () =>
+                    Effect.raceFirst(
+                      effect,
+                      unansweredRequest(
+                        method,
+                        readOnly,
+                        callerStopped,
+                        uncount.pipe(Effect.andThen(release)),
+                        marker,
+                        expire,
+                      ),
                     ),
-                  ),
-                () => uncount.pipe(Effect.andThen(marker.end)),
-              );
-            });
+                  () => {
+                    if (sent !== undefined) unanswered.delete(sent);
+                    return uncount.pipe(Effect.andThen(marker.end));
+                  },
+                );
+              },
+            );
         // Runtime calls in flight.
         const operations = new Set<CodexOperation>();
         const asOperation = <A, E, R>(
@@ -3326,6 +3347,8 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               readonly turnInput: ProviderAdapter.ProviderAdapterTurnInput;
               readonly hasPrompt?: boolean;
               readonly startSent?: boolean;
+              // turn/started named this start's turn.
+              announced?: boolean;
             }
           >(),
         );
@@ -3572,7 +3595,10 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
         // native thread: each one's answer and method.
         const abandonedRequests = new Map<
           string,
-          Map<Deferred.Deferred<void, CodexAppServerRetiredError>, string>
+          Map<
+            Deferred.Deferred<void, CodexAppServerRetiredError>,
+            { readonly method: string; readonly forget: Effect.Effect<void> }
+          >
         >();
         const markRequestAbandoned =
           (nativeThreadId: string, method: string) =>
@@ -3580,12 +3606,18 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
             Effect.gen(function* () {
               const answered = yield* Deferred.make<void, CodexAppServerRetiredError>();
               const held = abandonedRequests.get(nativeThreadId) ?? new Map();
-              abandonedRequests.set(nativeThreadId, held.set(answered, method));
+              abandonedRequests.set(
+                nativeThreadId,
+                held.set(answered, { method, forget: Fiber.interrupt(request) }),
+              );
               yield* Fiber.await(request).pipe(
                 Effect.onExit((observed) =>
                   Effect.suspend(() => {
                     held.delete(answered);
-                    if (held.size === 0) abandonedRequests.delete(nativeThreadId);
+                    // An unload can have dropped this map and a later request made another.
+                    if (held.size === 0 && abandonedRequests.get(nativeThreadId) === held) {
+                      abandonedRequests.delete(nativeThreadId);
+                    }
                     // Only closing the session interrupts these, and that is no answer.
                     const closed =
                       Exit.isFailure(observed) ||
@@ -3669,7 +3701,9 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           turnOrAncestor(context, (turn) => orphanOf(turn)?.expired === true);
         // Work that lives in the app-server process without a request or a turn of its own.
         const hasProcessBoundWork = Effect.fnUntraced(function* (
-          // What these turns left running does not count.
+          // The commands these turns left running do not count.
+          ignoredCommands: (context: ActiveCodexTurnContext) => boolean,
+          // Nor do their unfinished tools, captures and images.
           ignored: (context: ActiveCodexTurnContext) => boolean,
           // Nor do the running subagents these turns started.
           ignoredParent: (context: ActiveCodexTurnContext) => boolean,
@@ -3680,17 +3714,18 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
             ...(yield* Ref.get(settledTurns)),
             ...(yield* Ref.get(activeTurns)),
           ]);
-          const counts = (nativeTurnId: string) => {
+          const counts = (nativeTurnId: string, skipped = ignored) => {
             const context = contexts.get(nativeTurnId);
-            return context === undefined || !ignored(context);
+            return context === undefined || !skipped(context);
           };
           for (const [nativeTurnId, items] of yield* Ref.get(runningCommandItemsByTurn)) {
-            if (items.size > 0 && counts(nativeTurnId)) return true;
+            if (items.size > 0 && counts(nativeTurnId, ignoredCommands)) return true;
           }
           for (const [nativeTurnId, items] of yield* Ref.get(runningDynamicToolsByTurn)) {
             if (items.size > 0 && counts(nativeTurnId)) return true;
           }
-          if ([...(yield* Ref.get(pendingMcpCaptures)).keys()].some(counts)) return true;
+          if ([...(yield* Ref.get(pendingMcpCaptures)).keys()].some((id) => counts(id)))
+            return true;
           for (const [nativeTurnId, state] of imageTurns) {
             if ((state.running.size > 0 || state.saved.size > 0) && counts(nativeTurnId))
               return true;
@@ -3714,10 +3749,10 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           }
           return false;
         });
-        // Whether restarting the app-server would end nobody's work. Not wanted: a turn the user
-        // stopped, and a call past the request deadline or limit, which waits for something that
-        // is not coming. `own` is the thread of the stuck request: what its finished turns left
-        // running is lost to it anyway. With `jammed` its queue is stuck, so nothing of it counts.
+        // Whether restarting would end nobody's work. Not wanted: a stopped turn, or a call overdue.
+        // `own` is the stuck request's thread: what its finished turns left running is lost anyway.
+        // With `jammed` its queue is stuck, so its calls and goal pause do not count; a turn it
+        // runs, or one Codex is about to continue, still does.
         const nothingElseInProcess = Effect.fnUntraced(function* (
           own: Pick<CodexOperation, "threadId"> | undefined,
           jammed: boolean,
@@ -3726,23 +3761,33 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           const isOwn = (id: string | null | undefined) => ownThread !== null && id === ownThread;
           const blocked = (id: string | null | undefined) => jammed && isOwn(id);
           const now = yield* Clock.currentTimeMillis;
+          // Codex answers a thread's requests in order, so a tool call sent after an overdue one
+          // has not started.
+          const queuedBehind = (operation: CodexOperation) =>
+            [...unanswered].some(
+              (request) =>
+                request.threadId === operation.threadId &&
+                request.since < operation.since &&
+                now - request.since >= toMillis(CODEX_APP_SERVER_REQUEST_DEADLINE),
+            );
           for (const operation of operations) {
             if (
               operation.stalled === 0 &&
               !blocked(operation.threadId) &&
-              (operation.openEnded ||
-                now - operation.since < toMillis(CODEX_APP_SERVER_REQUEST_LIMIT))
+              (operation.openEnded
+                ? !queuedBehind(operation)
+                : now - operation.since < toMillis(CODEX_APP_SERVER_REQUEST_LIMIT))
             )
               return false;
           }
           // Not goalStops, which a Stop also holds for as long as it waits.
-          if ([...goalHolds.keys(), ...pausingGoalThreads].some((id) => !blocked(id))) return false;
+          if (goalHolds.size > 0 || [...pausingGoalThreads].some((id) => !blocked(id)))
+            return false;
           const interrupting = yield* Ref.get(interruptingNativeTurns);
           const unwanted = (context: ActiveCodexTurnContext) =>
             turnOrAncestor(
               context,
               (turn) =>
-                blocked(turn.providerThread.nativeThreadRef?.nativeId) ||
                 turn.stopRequested === true ||
                 interrupting.has(turn.nativeTurnId) ||
                 orphanOf(turn) !== undefined,
@@ -3755,7 +3800,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               turnOrAncestor(context, (turn) =>
                 isOwn(turn.providerThread.nativeThreadRef?.nativeId),
               ));
-          return !(yield* hasProcessBoundWork(leftover, unwanted, ownThread));
+          return !(yield* hasProcessBoundWork(leftover, unwanted, unwanted, ownThread));
         });
         const nothingElseRuns = Effect.fnUntraced(function* (
           own: Pick<CodexOperation, "threadId" | "appThreadId"> | undefined,
@@ -3788,7 +3833,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           if (held.length === 0) return;
           const method =
             stopped === undefined
-              ? (abandoned?.values().next().value ?? "thread/resume")
+              ? (abandoned?.values().next().value?.method ?? "thread/resume")
               : "turn/start";
           const answers = Effect.forEach(held, (answered) => Deferred.await(answered), {
             discard: true,
@@ -3815,13 +3860,17 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
             // Only a new app-server frees a thread whose queue never moves, so take one as soon
             // as that costs no other thread its work.
             const retire = yield* nothingElseRuns(jammedThread(threadId), true);
-            if (retire) yield* retireAppServer(error);
-            yield* Effect.logWarning("orchestration-v2.codex-app-server-request-unanswered", {
-              providerSessionId: input.providerSessionId,
-              method,
-              retire,
-            });
-            return yield* error;
+            // The queue can have moved during the port scan.
+            if (!held.every((answered) => Deferred.isDoneUnsafe(answered))) {
+              if (retire) yield* retireAppServer(error);
+              yield* Effect.logWarning("orchestration-v2.codex-app-server-request-unanswered", {
+                providerSessionId: input.providerSessionId,
+                method,
+                retire,
+              });
+              return yield* error;
+            }
+            yield* answers;
           }
           yield* rejectIfRetired;
         });
@@ -7360,6 +7409,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
             const pendingRootTurn = (yield* Ref.get(pendingRootTurns)).get(payload.threadId);
             // A turn that starts before the run's turn/start is sent is not the run's turn.
             if (pendingRootTurn !== undefined && pendingRootTurn.startSent !== false) {
+              pendingRootTurn.announced = true;
               yield* registerRootTurn({
                 ...pendingRootTurn,
                 nativeTurnId: payload.turn.id,
@@ -7635,6 +7685,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
             const closedThread = rootProviderThreads.get(payload.threadId);
             if (closedThread !== undefined) threadCwds.delete(closedThread.id);
             yield* endOrphanTurn(payload.threadId);
+            if (stoppedStarts.get(payload.threadId)?.lost) stoppedStarts.delete(payload.threadId);
             if (closing !== undefined) yield* Deferred.succeed(closing, undefined);
           }).pipe(
             Effect.andThen(
@@ -10296,7 +10347,12 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               ...(turnInput.appContext === undefined ? {} : { appContext: turnInput.appContext }),
               ...(configuredReasoningSummary === undefined ? {} : { configuredReasoningSummary }),
             });
-            const pendingTurn = { turnInput, hasPrompt: codexInput.length > 0, startSent: false };
+            const pendingTurn = {
+              turnInput,
+              hasPrompt: codexInput.length > 0,
+              startSent: false,
+              announced: false,
+            };
             yield* Ref.update(pendingRootTurns, (current) => {
               const updated = new Map(current);
               updated.set(threadId, pendingTurn);
@@ -10449,7 +10505,10 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
             }
             return yield* endOrphanTurn(threadId, orphan.nativeTurnId);
           }
-          if (yield* nothingElseRuns(jammedThread(threadId), true)) {
+          const retire = yield* nothingElseRuns(jammedThread(threadId), true);
+          // The turn can have ended, or Codex answered, during the port scan.
+          if (orphanTurns.get(threadId) !== orphan || orphan.acknowledged) return;
+          if (retire) {
             const error = new CodexAppServerUnresponsiveError({
               method: "turn/interrupt",
               within: CODEX_APP_SERVER_REQUEST_DEADLINE,
@@ -10577,17 +10636,20 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                   // has its turn, and failing it would interrupt work that is under way.
                   Effect.catchIf(isCodexAppServerUnresponsiveError, (error) =>
                     Effect.gen(function* () {
-                      const turns = new Map([
-                        ...(yield* Ref.get(settledTurns)),
-                        ...(yield* Ref.get(activeTurns)),
-                      ]);
-                      const announced = startedRootTurn(
-                        turns.values(),
-                        threadId,
-                        turnInput.attemptId,
-                        previousTurns,
-                      );
-                      if (retired || announced === undefined) return yield* error;
+                      if (!pendingTurn.announced) return yield* error;
+                      // A retired app-server takes a running turn with it.
+                      if (retired) {
+                        const running = startedRootTurn(
+                          (yield* Ref.get(activeTurns)).values(),
+                          threadId,
+                          turnInput.attemptId,
+                          previousTurns,
+                        );
+                        if (running !== undefined) return yield* error;
+                        return;
+                      }
+                      // Codex can still queue the thread behind the unanswered request.
+                      yield* markRequestAbandoned(threadId, "turn/start")(request);
                     }),
                   ),
                 ),
@@ -11096,7 +11158,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           hasPendingBackgroundWork: Effect.suspend(() =>
             requestsAwaitingAnswer > 0 || [...orphanTurns.keys()].some(countsAsWork)
               ? Effect.succeed(true)
-              : hasProcessBoundWork(isExpiredWork, isExpiredWork, null),
+              : hasProcessBoundWork(isExpiredWork, isExpiredWork, isExpiredWork, null),
           ),
           // Untraced: the run's event stream calls this once per provider event.
           hasPendingBackgroundWorkForThread: Effect.fnUntraced(function* (providerThread) {
@@ -11269,35 +11331,46 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                 restartLoads.set(nativeThreadId, restartLoad);
               }
               const hold = holdGoalUpdates(nativeThreadId);
-              const response = yield* ensureInitialized.pipe(
-                Effect.andThen(appThreadId == null ? resume : reportingResume(appThreadId, resume)),
-                Effect.flatMap(decodeCodexResumeMetadata),
-                // Stay registered: a lost or undecodable response may still have resumed the thread.
-                Effect.onError(() =>
-                  Effect.suspend(() => {
-                    if (previousRoot !== undefined) {
-                      rootProviderThreads.set(nativeThreadId, previousRoot);
-                    }
-                    return releaseGoalUpdates(nativeThreadId, hold);
-                  }),
-                ),
-              );
-              if (restartLoad !== undefined) restartLoad.loaded = true;
-              const resumed = {
-                ...threadInput.providerThread,
-                providerSessionId: input.providerSessionId,
-                providerInstanceId: adapterOptions.instanceId,
-                status: "idle",
-                nativeThreadRef: {
-                  driver: CODEX_PROVIDER,
-                  nativeId: response.thread.id,
-                  strength: "strong",
-                },
-                nativeConversationHeadRef: threadInput.providerThread.nativeConversationHeadRef,
-                updatedAt: codexTimestamp(response.thread.updatedAt),
-              } satisfies OrchestrationV2ProviderThread;
-              rootProviderThreads.set(nativeThreadId, resumed);
-              yield* releaseGoalUpdates(nativeThreadId, hold);
+              const resumed = yield* Effect.gen(function* () {
+                const response = yield* ensureInitialized.pipe(
+                  Effect.andThen(
+                    appThreadId == null ? resume : reportingResume(appThreadId, resume),
+                  ),
+                  Effect.flatMap(decodeCodexResumeMetadata),
+                  // Stay registered: a lost or undecodable response may still have resumed the thread.
+                  Effect.onError(() =>
+                    Effect.suspend(() => {
+                      if (previousRoot !== undefined) {
+                        rootProviderThreads.set(nativeThreadId, previousRoot);
+                      }
+                      return Effect.void;
+                    }),
+                  ),
+                );
+                // An idle thread runs no turn, so a stopped turn/start left none behind.
+                if (
+                  response.thread.status?.type === "idle" &&
+                  stoppedStarts.get(nativeThreadId)?.lost
+                ) {
+                  stoppedStarts.delete(nativeThreadId);
+                }
+                if (restartLoad !== undefined) restartLoad.loaded = true;
+                const resumed = {
+                  ...threadInput.providerThread,
+                  providerSessionId: input.providerSessionId,
+                  providerInstanceId: adapterOptions.instanceId,
+                  status: "idle",
+                  nativeThreadRef: {
+                    driver: CODEX_PROVIDER,
+                    nativeId: response.thread.id,
+                    strength: "strong",
+                  },
+                  nativeConversationHeadRef: threadInput.providerThread.nativeConversationHeadRef,
+                  updatedAt: codexTimestamp(response.thread.updatedAt),
+                } satisfies OrchestrationV2ProviderThread;
+                rootProviderThreads.set(nativeThreadId, resumed);
+                return resumed;
+              }).pipe(Effect.ensuring(releaseGoalUpdates(nativeThreadId, hold)));
               return rootProviderThreads.get(nativeThreadId) ?? resumed;
             },
             (effect, threadInput) =>
@@ -11395,7 +11468,15 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               // not. Any other pause gets the request deadline, then finishes on its own.
               const held =
                 stoppedStarts.has(nativeThreadId) || abandonedRequests.has(nativeThreadId);
-              return endRestartLoad(nativeThreadId, load, true).pipe(
+              // It can outlive this call, so it counts as work of its own.
+              return asOperation(
+                {
+                  threadId: nativeThreadId,
+                  appThreadId: providerThread.appThreadId,
+                  openEnded: false,
+                },
+                endRestartLoad(nativeThreadId, load, true),
+              ).pipe(
                 Effect.forkIn(scope, { startImmediately: true }),
                 Effect.flatMap((ending) =>
                   held
@@ -11490,6 +11571,8 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           steerTurn: Effect.fn("CodexAdapter.steerTurn")(
             function* (turnInput) {
               const threadId = yield* getNativeThreadId(turnInput.providerThread);
+              // Before picking the turn, which can end or retry during the wait.
+              yield* awaitThreadQueue(threadId);
               const latestTurnId = latestRunTurnId(turnInput.providerTurnId);
               const held = heldGoalTurn(turnInput.providerThread, latestTurnId);
               const providerTurnId =
@@ -11528,7 +11611,6 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                 });
               }
 
-              yield* awaitThreadQueue(threadId);
               yield* applyServiceTier(threadId, turnInput.modelSelection);
               const codexInput = yield* toCodexInput(
                 turnInput.message,
@@ -11685,6 +11767,8 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                   );
                 }
               }
+              // Whether Codex has dropped the thread, so that no turn runs on it.
+              let closed = unloadInput.archive === true;
               // Archive also unloads, inline and without thread/closed; resumeNativeThread
               // unarchives it on the next turn.
               if (unloadInput.archive === true) {
@@ -11714,6 +11798,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               } else {
                 const closing = yield* unsubscribeNativeThread(nativeThreadId);
                 if (unloadInput.awaitClosed === true) yield* Deferred.await(closing);
+                closed = Deferred.isDoneUnsafe(closing);
               }
               // No turn/completed arrives for an unloaded thread, so a Stop Codex never
               // confirmed would otherwise keep its turn open for the life of the session.
@@ -11723,10 +11808,20 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               }
               const stoppedStart = stoppedStarts.get(nativeThreadId);
               if (stoppedStart !== undefined) {
-                stoppedStarts.delete(nativeThreadId);
+                // Unsubscribing does not end a turn, so until Codex closes the thread or
+                // reports it idle, it starts no new one.
+                if (closed) stoppedStarts.delete(nativeThreadId);
+                else stoppedStart.lost = true;
                 yield* dropPendingTurn(nativeThreadId, stoppedStart.pendingTurn);
                 yield* Deferred.succeed(stoppedStart.handled, undefined);
                 yield* stoppedStart.forget;
+              }
+              // The unloaded thread has nothing queued that still matters.
+              const abandoned = abandonedRequests.get(nativeThreadId);
+              abandonedRequests.delete(nativeThreadId);
+              for (const [answered, { forget }] of abandoned ?? []) {
+                yield* Deferred.succeed(answered, undefined);
+                yield* forget;
               }
               // Force stop can unload one thread while the shared session stays alive.
               // A stopped start can no longer register on this attachment.
