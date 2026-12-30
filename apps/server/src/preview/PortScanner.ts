@@ -90,7 +90,12 @@ export class PortDiscovery extends Context.Service<
     /**
      * Whether any of `threadIds` owns a listening local server started by an agent (not a terminal).
      */
-    readonly hasAgentServerForThreads: (threadIds: ReadonlySet<ThreadId>) => Effect.Effect<boolean>;
+    // Whether one of these threads' agents left a server listening. A scan that cannot read who
+    // listens answers `whenScanFails`, or false without it.
+    readonly hasAgentServerForThreads: (
+      threadIds: ReadonlySet<ThreadId>,
+      options?: { readonly whenScanFails: boolean },
+    ) => Effect.Effect<boolean>;
   }
 >()("t3/preview/PortScanner/PortDiscovery") {}
 
@@ -736,6 +741,8 @@ export const make = Effect.gen(function* PortDiscoveryMake() {
   // Servers can outlive their agent or a restart. Scans are serialized, and each covers
   // only requests made before its socket snapshot. An exit during a scan needs another.
   let requestedAgentScan = 1;
+  // Probes that could not tell who listens.
+  let failedProbes = 0;
   let completedAgentScan = 0;
 
   const readAgentThreads = Effect.fn("PortDiscovery.readAgentThreads")(function* (
@@ -950,6 +957,7 @@ export const make = Effect.gen(function* PortDiscoveryMake() {
       Effect.orElseSucceed(() => null),
       Effect.map((listeners) => {
         if (listeners !== null) return listeners;
+        failedProbes += 1;
         requestedAgentScan += 1;
         return new Map<number, AgentListener | null>();
       }),
@@ -963,6 +971,7 @@ export const make = Effect.gen(function* PortDiscoveryMake() {
             ? yield* readWindowsListeners
             : yield* readPsListeners().pipe(
                 Effect.orElseSucceed(() => {
+                  failedProbes += 1;
                   requestedAgentScan += 1;
                   return new Map<number, AgentListener | null>();
                 }),
@@ -1316,7 +1325,12 @@ export const make = Effect.gen(function* PortDiscoveryMake() {
         cause: error,
         probe,
         platform: hostPlatform,
-      }).pipe(Effect.as(null));
+      }).pipe(
+        Effect.map(() => {
+          failedProbes += 1;
+          return null;
+        }),
+      );
 
   const terminalOwnersOf = (state: ScannerState): ReadonlyMap<number, ServerOwner> => {
     const terminalOwners = new Map<number, ServerOwner>();
@@ -1328,10 +1342,14 @@ export const make = Effect.gen(function* PortDiscoveryMake() {
     return terminalOwners;
   };
 
+  // Neither /proc nor lsof could say who listens.
   const emptyUnixScanResult = (): {
     readonly listeners: ReadonlyArray<DiscoveredLocalServer>;
     readonly owners: ReadonlyMap<number, ServerOwner>;
-  } => ({ listeners: [], owners: new Map() });
+  } => {
+    failedProbes += 1;
+    return { listeners: [], owners: new Map() };
+  };
 
   const scanUnixListeners = Effect.fnUntraced(function* (
     resolveOwners: (pids: ReadonlyArray<number>) => Effect.Effect<ReadonlyMap<number, ServerOwner>>,
@@ -1432,7 +1450,7 @@ export const make = Effect.gen(function* PortDiscoveryMake() {
 
   const hasAgentServerForThreads: PortDiscovery["Service"]["hasAgentServerForThreads"] = Effect.fn(
     "PortDiscovery.hasAgentServerForThreads",
-  )(function* (threadIds) {
+  )(function* (threadIds, options) {
     if (threadIds.size === 0 || !listenerDiscovery) return false;
     return yield* scanSemaphore.withPermits(1)(
       Effect.gen(function* () {
@@ -1441,6 +1459,7 @@ export const make = Effect.gen(function* PortDiscoveryMake() {
         // Re-read ownership even while retained: a PID reused between polls must not pin a session.
         yield* clearOwnerCaches;
         const request = requestedAgentScan;
+        const failedBefore = failedProbes;
         const resolveOwners = (pids: ReadonlyArray<number>) =>
           withAgentOwners(terminalOwners, pids, request);
         // Inspect per-PID owners before presentation port deduplication so two listeners sharing
@@ -1452,19 +1471,22 @@ export const make = Effect.gen(function* PortDiscoveryMake() {
                 "netstat.exe",
               ).pipe(
                 Effect.orElseSucceed(() => null),
-                Effect.flatMap((listeners) =>
-                  listeners === null
-                    ? Effect.succeed(new Map<number, ServerOwner>())
-                    : resolveOwners([
-                        ...new Set(listeners.flatMap(({ pid }) => (pid === null ? [] : [pid]))),
-                      ]),
-                ),
+                Effect.flatMap((listeners) => {
+                  if (listeners === null) {
+                    failedProbes += 1;
+                    return Effect.succeed(new Map<number, ServerOwner>());
+                  }
+                  return resolveOwners([
+                    ...new Set(listeners.flatMap(({ pid }) => (pid === null ? [] : [pid]))),
+                  ]);
+                }),
               )
             : (yield* scanUnixListeners(resolveOwners)).owners;
-        return [...owners.values()].some(
+        const found = [...owners.values()].some(
           (owner) =>
             owner.terminal === null && owner.agent != null && threadIds.has(owner.agent.threadId),
         );
+        return found || (failedProbes !== failedBefore && options?.whenScanFails === true);
       }).pipe(
         Effect.ensuring(
           Effect.gen(function* () {

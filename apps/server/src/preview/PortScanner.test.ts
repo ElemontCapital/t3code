@@ -1402,6 +1402,61 @@ effectIt.effect.each(["linux-proc", "linux-lsof", "darwin", "win32"] as const)(
   },
 );
 
+effectIt.effect.each([
+  { platform: "win32", fails: "netstat.exe" },
+  { platform: "win32", fails: "powershell.exe" },
+  { platform: "linux", fails: "lsof" },
+  { platform: "darwin", fails: "ps" },
+  { platform: "linux", fails: "nothing" },
+] as const)(
+  "answers what the caller asks when the $platform scan cannot run $fails",
+  ({ platform, fails }) => {
+    const layer = layerScanner.pipe(
+      Layer.provide(
+        Layer.mergeAll(
+          layerNoProc,
+          Layer.succeed(ProcessRunner.ProcessRunner, {
+            run: (input) => {
+              const command =
+                input.command === "netstat.exe"
+                  ? "netstat.exe"
+                  : input.command.endsWith("powershell.exe")
+                    ? "powershell.exe"
+                    : isLsofProbe(input)
+                      ? "lsof"
+                      : "ps";
+              if (command === fails) return processProbeFailure(input);
+              return Effect.succeed(
+                processOutput(
+                  command === "lsof"
+                    ? "p4500\ncnode\nn127.0.0.1:4500\n"
+                    : "  TCP    127.0.0.1:4500  0.0.0.0:0  LISTENING  4500\r\n",
+                ),
+              );
+            },
+          }),
+          Layer.succeed(HostProcess.Platform, platform),
+          Layer.succeed(HostProcess.Environment, {}),
+          FetchHttpClient.layer,
+        ),
+      ),
+    );
+
+    return Effect.gen(function* () {
+      const scanner = yield* PortScanner.PortDiscovery;
+      const threads = new Set([ThreadId.make("thread-agent")]);
+      expect(yield* scanner.hasAgentServerForThreads(threads)).toBe(false);
+      expect(yield* scanner.hasAgentServerForThreads(threads, { whenScanFails: true })).toBe(
+        fails !== "nothing",
+      );
+    }).pipe(
+      Effect.provide(layer),
+      Effect.provideService(WindowsProcessEnvironment.NativeBinding, null),
+      Effect.provideService(WindowsTcpListeners.NativeBinding, null),
+    );
+  },
+);
+
 // https://github.com/pingdotgg/t3code/issues/63190
 effectIt.effect("finds an agent's macOS server whose process.title hides its environment", () => {
   const thread = ThreadId.make("thread-agent");

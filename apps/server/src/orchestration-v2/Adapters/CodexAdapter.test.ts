@@ -4401,21 +4401,26 @@ describe("CodexAdapter session lifecycle & initialize", () => {
     }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
   );
 
-  it.effect("keeps the app-server when the dev-server scan fails", () =>
-    Effect.gen(function* () {
-      const { stuck, onRequest } = makeStuckStarts();
-      const { harness, thread, controller } = yield* openCodexHarness({
-        scenario: "scan-fails",
-        hasAgentServerForThreads: () => Effect.die("scan failed"),
-        client: { onRequest },
-      });
-      yield* harness.ensureThread({ threadId: ThreadId.make("thread-other") });
-      stuck.on = true;
-      yield* stopStuckStart(thread);
-      const exited = yield* watchExit(harness);
-      yield* passBusyTime(controller, 660);
-      assert.isUndefined(exited.pollUnsafe());
-    }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
+  it.effect.each(["dies", "cannot read it"] as const)(
+    "keeps the app-server when the dev-server scan %s",
+    (scan) =>
+      Effect.gen(function* () {
+        const { stuck, onRequest } = makeStuckStarts();
+        const { harness, thread, controller } = yield* openCodexHarness({
+          scenario: `scan-${scan.replaceAll(" ", "-")}`,
+          hasAgentServerForThreads: (_threads, options) =>
+            scan === "dies"
+              ? Effect.die("scan failed")
+              : Effect.succeed(options?.whenScanFails === true),
+          client: { onRequest },
+        });
+        yield* harness.ensureThread({ threadId: ThreadId.make("thread-other") });
+        stuck.on = true;
+        yield* stopStuckStart(thread);
+        const exited = yield* watchExit(harness);
+        yield* passBusyTime(controller, 660);
+        assert.isUndefined(exited.pollUnsafe());
+      }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
   );
 
   it.effect("sends no fork behind a request given up on while the fork was prepared", () =>

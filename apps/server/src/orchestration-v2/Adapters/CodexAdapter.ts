@@ -3838,8 +3838,8 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           const hasServer = adapterOptions.hasAgentServerForThreads;
           if (hasServer === undefined || appThreads.size === 0) return true;
           // A scan that fails proves nothing, so it keeps the app-server.
-          if (yield* hasServer(appThreads).pipe(Effect.catchCause(() => Effect.succeed(true))))
-            return false;
+          const listening = hasServer(appThreads, { whenScanFails: true });
+          if (yield* listening.pipe(Effect.catchCause(() => Effect.succeed(true)))) return false;
           // The scan takes a while, and work can have started during it.
           return yield* nothingElseInProcess(own, jammed);
         });
