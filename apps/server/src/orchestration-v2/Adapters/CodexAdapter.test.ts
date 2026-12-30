@@ -952,7 +952,7 @@ describe("CodexAdapter session lifecycle & initialize", () => {
       Effect.gen(function* () {
         const sent = yield* Deferred.make<void>();
         let configReadCount = 0;
-        const { thread } = yield* openCodexHarness({
+        const { harness, thread } = yield* openCodexHarness({
           scenario: `turn-start-unanswered-${hungMethod}`,
           client: {
             onRequest: (method, _params, _ctrl, fallback) => {
@@ -980,7 +980,103 @@ describe("CodexAdapter session lifecycle & initialize", () => {
         yield* TestClock.adjust("5 minutes");
         const settled = yield* Fiber.join(outcome);
         assert.isTrue(Option.isSome(settled) && failedOnDeadline(settled.value));
+        assert.isTrue(Exit.isFailure(yield* harness.awaitStreamExit()));
       }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
+  );
+
+  // regression: one slow request on a busy shared app-server ended every thread's turn
+  it.effect("fails only the thread/start a still-sending app-server never answers", () =>
+    Effect.gen(function* () {
+      const sent = yield* Deferred.make<void>();
+      let unanswered = true;
+      const { harness, controller } = yield* openCodexHarness({
+        scenario: "thread-start-unanswered-busy",
+        ensureThread: false,
+        client: {
+          onRequest: (method, _params, _ctrl, fallback) => {
+            if (method !== "thread/start" || !unanswered) return fallback();
+            unanswered = false;
+            return Deferred.succeed(sent, undefined).pipe(Effect.andThen(Effect.never));
+          },
+        },
+      });
+      const ensured = yield* harness
+        .ensureThread({ threadId: ThreadId.make("thread-unanswered") })
+        .pipe(Effect.exit, Effect.forkChild({ startImmediately: true }));
+      yield* Deferred.await(sent);
+      yield* TestClock.adjust("100 seconds");
+      yield* controller.emitNotification("thread/status/changed", {
+        threadId: "another-thread",
+        status: { type: "idle" },
+      });
+      yield* TestClock.adjust("20 seconds");
+
+      assert.isTrue(failedOnDeadline(yield* Fiber.join(ensured)));
+      yield* harness.ensureThread({ threadId: ThreadId.make("thread-next") });
+    }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
+  );
+
+  it.effect("runs a turn whose config/read a still-sending app-server never answers", () =>
+    Effect.gen(function* () {
+      const sent = yield* Deferred.make<void>();
+      let configReadCount = 0;
+      const { thread, controller } = yield* openCodexHarness({
+        scenario: "config-read-unanswered-busy",
+        client: {
+          onRequest: (method, _params, _ctrl, fallback) => {
+            if (method !== "config/read" || (configReadCount += 1) !== 2) return fallback();
+            return Deferred.succeed(sent, undefined).pipe(Effect.andThen(Effect.never));
+          },
+        },
+      });
+      const turn = yield* thread.turn("Hello").pipe(Effect.forkChild({ startImmediately: true }));
+      yield* Deferred.await(sent);
+      yield* TestClock.adjust("100 seconds");
+      yield* controller.emitNotification("thread/status/changed", {
+        threadId: "another-thread",
+        status: { type: "idle" },
+      });
+      yield* TestClock.adjust("20 seconds");
+
+      const { terminal } = yield* Fiber.join(turn);
+      assert.equal(terminal.status, "completed");
+    }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
+  );
+
+  it.effect("interrupts a turn that starts after its unanswered turn/start failed", () =>
+    Effect.gen(function* () {
+      const sent = yield* Deferred.make<void>();
+      const { thread, controller, nativeThreadId } = yield* openCodexHarness({
+        scenario: "turn-start-unanswered-busy",
+        client: {
+          onRequest: (method, _params, _ctrl, fallback) =>
+            method === "turn/start"
+              ? Deferred.succeed(sent, undefined).pipe(Effect.andThen(Effect.never))
+              : fallback(),
+        },
+      });
+      const outcome = yield* thread
+        .startTurn("Hello")
+        .pipe(Effect.exit, Effect.forkChild({ startImmediately: true }));
+      yield* Deferred.await(sent);
+      yield* TestClock.adjust("100 seconds");
+      yield* controller.emitNotification("thread/status/changed", {
+        threadId: "another-thread",
+        status: { type: "idle" },
+      });
+      yield* TestClock.adjust("20 seconds");
+      assert.isTrue(failedOnDeadline(yield* Fiber.join(outcome)));
+
+      yield* controller.emitNotification("turn/started", {
+        threadId: nativeThreadId(),
+        turn: { id: "late-turn", status: "inProgress", items: [], startedAt: 1 },
+      });
+      yield* TestClock.adjust("1 second");
+      assert.deepEqual(
+        controller.requests().find((request) => request.method === "turn/interrupt")?.params,
+        { threadId: nativeThreadId(), turnId: "late-turn" },
+      );
+    }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
   );
 });
 

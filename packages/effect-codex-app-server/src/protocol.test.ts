@@ -363,6 +363,33 @@ it.layer(NodeServices.layer)("effect-codex-app-server protocol", (it) => {
     }),
   );
 
+  it.effect("counts messages read and names the notification it is waiting on", () =>
+    Effect.gen(function* () {
+      const { stdio, input } = yield* makeInMemoryStdio();
+      const started = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+      const finished = yield* Deferred.make<void>();
+      const transport = yield* CodexProtocol.makeCodexAppServerPatchedProtocol({
+        stdio,
+        onNotification: (notification) =>
+          notification.method === "x/slow"
+            ? Deferred.succeed(started, undefined).pipe(Effect.andThen(Deferred.await(release)))
+            : Deferred.succeed(finished, undefined).pipe(Effect.asVoid),
+      });
+      yield* Queue.offer(
+        input,
+        encoder.encode('not json\n{"method":"x/slow"}\n{"method":"x/next"}\n'),
+      );
+
+      yield* Deferred.await(started);
+      assert.deepEqual(yield* transport.inbound, { messages: 1, handling: "x/slow" });
+
+      yield* Deferred.succeed(release, undefined);
+      yield* Deferred.await(finished);
+      assert.equal((yield* transport.inbound).messages, 2);
+    }),
+  );
+
   it.effect("keeps processing protocol messages while an approval is pending", () =>
     Effect.gen(function* () {
       const { stdio, input, output } = yield* makeInMemoryStdio();

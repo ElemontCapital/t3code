@@ -41,6 +41,7 @@ export class CodexAppServerClient extends Context.Service<
   {
     readonly raw: CodexAppServerClientRaw;
     readonly awaitTermination: Effect.Effect<never, CodexError.CodexAppServerError>;
+    readonly inbound: CodexProtocol.CodexAppServerPatchedProtocol["inbound"];
     readonly request: <M extends CodexRpc.ClientRequestMethod>(
       method: M,
       payload: CodexRpc.ClientRequestParamsByMethod[M],
@@ -260,6 +261,7 @@ export const make = Effect.fn("effect-codex-app-server/CodexAppServerClient.make
 
   return CodexAppServerClient.of({
     awaitTermination: Deferred.await(termination),
+    inbound: transport.inbound,
     raw: {
       notifications: transport.incomingNotifications,
       requests: transport.incomingRequests,

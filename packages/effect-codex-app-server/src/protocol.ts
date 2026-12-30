@@ -41,6 +41,14 @@ export interface CodexAppServerIncomingRequest {
   readonly params?: unknown;
 }
 
+/** What the reader has taken from the app-server, to tell a busy connection from a hung one. */
+export interface CodexAppServerInbound {
+  /** JSON-RPC messages read so far. */
+  readonly messages: number;
+  /** The notification whose handler the reader is waiting on, which stops it reading more. */
+  readonly handling: string | undefined;
+}
+
 export interface CodexAppServerPatchedProtocolOptions {
   readonly stdio: Stdio.Stdio;
   readonly terminationError?: Effect.Effect<CodexError.CodexAppServerError>;
@@ -61,6 +69,7 @@ export interface CodexAppServerPatchedProtocolOptions {
 export interface CodexAppServerPatchedProtocol {
   readonly incomingNotifications: Stream.Stream<CodexAppServerIncomingNotification>;
   readonly incomingRequests: Stream.Stream<CodexAppServerIncomingRequest>;
+  readonly inbound: Effect.Effect<CodexAppServerInbound>;
   readonly request: (
     method: string,
     payload?: unknown,
@@ -187,6 +196,8 @@ export const makeCodexAppServerPatchedProtocol = Effect.fn("makeCodexAppServerPa
     const remainder: Array<string> = [];
     let remainderBytes = 0;
     let consecutiveStrayLines = 0;
+    let incomingMessages = 0;
+    let handlingMethod: string | undefined;
     const terminationHandled = yield* Ref.make(false);
     const terminationFailure = yield* Ref.make(Option.none<CodexError.CodexAppServerError>());
     const terminationSignal = yield* Deferred.make<void>();
@@ -472,14 +483,20 @@ export const makeCodexAppServerPatchedProtocol = Effect.fn("makeCodexAppServerPa
       // Notifications carry no id and responses no method, so only requests can match twice.
       if (isIncomingNotification(value)) {
         consecutiveStrayLines = 0;
-        return yield* handleNotification(value);
+        incomingMessages += 1;
+        handlingMethod = value.method;
+        yield* handleNotification(value);
+        handlingMethod = undefined;
+        return;
       }
       if (isIncomingRequest(value)) {
         consecutiveStrayLines = 0;
+        incomingMessages += 1;
         return yield* handleRequest(value);
       }
       if (isIncomingResponse(value)) {
         consecutiveStrayLines = 0;
+        incomingMessages += 1;
         return yield* handleResponse(value);
       }
       return yield* skipStrayLine(
@@ -613,6 +630,7 @@ export const makeCodexAppServerPatchedProtocol = Effect.fn("makeCodexAppServerPa
     return {
       incomingNotifications: Stream.fromQueue(incomingNotifications),
       incomingRequests: Stream.fromQueue(incomingRequests),
+      inbound: Effect.sync(() => ({ messages: incomingMessages, handling: handlingMethod })),
       request,
       notify,
       respond,

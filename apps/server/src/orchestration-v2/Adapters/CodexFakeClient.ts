@@ -200,6 +200,7 @@ export const makeFakeCodexClient = Effect.fn("CodexFakeClient.make")(function* (
 
   let threadCounter = 0;
   let turnCounter = 0;
+  let inboundMessages = 0;
   let itemCounter = 0;
   let lastTurn: { readonly threadId: string; readonly turnId: string } | undefined;
 
@@ -208,6 +209,7 @@ export const makeFakeCodexClient = Effect.fn("CodexFakeClient.make")(function* (
       method: string,
       params: unknown,
     ) {
+      inboundMessages += 1;
       const handler = notificationHandlers.get(method);
       if (handler !== undefined) {
         return yield* handler(params);
@@ -220,6 +222,7 @@ export const makeFakeCodexClient = Effect.fn("CodexFakeClient.make")(function* (
       method: string,
       params: unknown,
     ) {
+      inboundMessages += 1;
       const handler = requestHandlers.get(method);
       if (handler !== undefined) {
         return yield* handler(params);
@@ -613,6 +616,7 @@ export const makeFakeCodexClient = Effect.fn("CodexFakeClient.make")(function* (
       respondError: () => Effect.void,
     },
     awaitTermination: Deferred.await(termination),
+    inbound: Effect.sync(() => ({ messages: inboundMessages, handling: undefined })),
     request: ((method, payload) =>
       dispatchRequest(method, payload)) as CodexClient.CodexAppServerClient["Service"]["request"],
     notify: (method, payload) => dispatchNotify(method, payload),
