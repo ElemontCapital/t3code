@@ -1708,6 +1708,8 @@ interface CodexStoppedStart {
   readonly pendingTurn: PendingCodexTurn;
   // Completes once Codex's answer is dealt with. Fails if the session closes first.
   readonly handled: Deferred.Deferred<void, CodexAppServerRetiredError>;
+  // Stops watching the request, once Codex has unloaded its thread and so is past it.
+  readonly forget: Effect.Effect<void>;
   // turn/started named the turn first, and it was ended then.
   claimed?: true;
   // The answer could not be read and no turn has been named.
@@ -10336,10 +10338,11 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           threadId: string,
           pendingTurn: PendingCodexTurn,
           previousTurns: Parameters<typeof claimStoppedTurn>[3],
-          answer: Effect.Effect<CodexSchema.V2TurnStartResponse, E>,
+          request: Fiber.Fiber<CodexSchema.V2TurnStartResponse, E>,
         ) {
           const stopped: CodexStoppedStart = {
             pendingTurn,
+            forget: Fiber.interrupt(request),
             handled: yield* Deferred.make<void, CodexAppServerRetiredError>(),
           };
           stoppedStarts.set(threadId, stopped);
@@ -10361,7 +10364,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
             );
             if (ended) stopped.claimed = true;
           });
-          const answered = answer.pipe(
+          const answered = Fiber.join(request).pipe(
             Effect.tapError((error) =>
               Effect.sync(() => {
                 closed = isCodexAppServerRetiredError(error);
@@ -10592,7 +10595,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               (request) =>
                 continuation !== undefined && Deferred.isDoneUnsafe(continuation.unloaded)
                   ? Fiber.interrupt(request)
-                  : endStoppedStart(threadId, pendingTurn, previousTurns, Fiber.join(request)),
+                  : endStoppedStart(threadId, pendingTurn, previousTurns, request),
             );
           },
           (effect, turnInput) =>
@@ -11723,6 +11726,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                 stoppedStarts.delete(nativeThreadId);
                 yield* dropPendingTurn(nativeThreadId, stoppedStart.pendingTurn);
                 yield* Deferred.succeed(stoppedStart.handled, undefined);
+                yield* stoppedStart.forget;
               }
               // Force stop can unload one thread while the shared session stays alive.
               // A stopped start can no longer register on this attachment.

@@ -3523,6 +3523,24 @@ describe("CodexAdapter session lifecycle & initialize", () => {
     }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
   );
 
+  it.effect("stops watching a stopped turn/start once its thread is unloaded", () =>
+    Effect.gen(function* () {
+      const { stuck, onRequest } = makeStuckStarts();
+      const { harness, thread, controller, hasPendingBackgroundWork } = yield* openCodexHarness({
+        scenario: "stopped-start-forgotten",
+        client: { onRequest },
+      });
+      stuck.on = true;
+      yield* stopStuckStart(thread);
+      assert.isTrue(yield* hasPendingBackgroundWork);
+      yield* harness.session.unloadThread!({ providerThread: thread.currentProviderThread() });
+      assert.isFalse(yield* hasPendingBackgroundWork);
+      const exited = yield* watchExit(harness);
+      yield* passBusyTime(controller, 660);
+      assert.isUndefined(exited.pollUnsafe());
+    }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
+  );
+
   // Loading without the server names would switch the user's disabled MCP servers back on.
   it.effect("waits for a late config/read before it starts a thread", () =>
     Effect.gen(function* () {
