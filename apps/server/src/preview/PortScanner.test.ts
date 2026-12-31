@@ -1506,9 +1506,12 @@ effectIt.effect.each([
   { reason: "PermissionDenied", failed: true },
   // The process has exited, so it serves nothing.
   { reason: "NotFound", failed: false },
+  { reason: "Unknown", code: "ESRCH", failed: false },
 ] as const)(
   "takes a listener whose environment fails with $reason for a failed scan: $failed",
-  ({ reason, failed }) => {
+  (given) => {
+    const { reason, failed } = given;
+    const cause = "code" in given ? { code: given.code } : undefined;
     const missing = FileSystem.makeNoop({});
     const layer = layerProbeFailure(
       () => Effect.succeed(processOutput("p4500\ncnode\nn127.0.0.1:4500\n")),
@@ -1521,6 +1524,7 @@ effectIt.effect.each([
                   _tag: reason,
                   module: "FileSystem",
                   method: "readFileString",
+                  cause,
                 }),
               )
             : missing.readFileString(path),
@@ -1566,6 +1570,59 @@ effectIt.effect(
       expect(yield* ask).toBe(true);
       expect(yield* ask).toBe(true);
     }).pipe(Effect.provide(layer));
+  },
+);
+
+effectIt.effect.each(["nothing", "ps -A", "ps -A with an error", "the ancestors"] as const)(
+  "takes a failed macOS ancestor lookup for a failed scan: %s",
+  (fails) => {
+    const layer = layerScanner.pipe(
+      Layer.provide(
+        Layer.mergeAll(
+          layerNoProc,
+          Layer.succeed(ProcessRunner.ProcessRunner, {
+            run: (input) => {
+              if (isLsofProbe(input)) {
+                return Effect.succeed(processOutput("p4600\ncnode\nn127.0.0.1:47101\n"));
+              }
+              if (input.args[0] === "-A") {
+                if (fails === "ps -A") return processProbeFailure(input);
+                return Effect.succeed(
+                  fails === "ps -A with an error"
+                    ? {
+                        ...processOutput(""),
+                        code: ChildProcessSpawner.ExitCode(1),
+                        stderr: "ps: cannot read",
+                      }
+                    : processOutput("4600 4500 4400\n4500 1 4400\n"),
+                );
+              }
+              const pids = input.args[input.args.indexOf("-p") + 1]!.split(",");
+              if (fails === "the ancestors" && pids.includes("4500")) {
+                return processProbeFailure(input);
+              }
+              return Effect.succeed(
+                processOutput(pids.includes("4600") ? "4600 4500 4400 next-server\n" : ""),
+              );
+            },
+          }),
+          Layer.succeed(HostProcess.Platform, "darwin"),
+          Layer.succeed(HostProcess.Environment, {}),
+          FetchHttpClient.layer,
+        ),
+      ),
+    );
+
+    return Effect.gen(function* () {
+      const scanner = yield* PortScanner.PortDiscovery;
+      const threads = new Set([ThreadId.make("thread-agent")]);
+      expect(yield* scanner.hasAgentServerForThreads(threads, { whenScanFails: true })).toBe(
+        fails !== "nothing",
+      );
+    }).pipe(
+      Effect.provide(layer),
+      Effect.provideService(MacProcessEnvironment.NativeBinding, null),
+    );
   },
 );
 

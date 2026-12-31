@@ -89,9 +89,8 @@ export class PortDiscovery extends Context.Service<
     ) => Effect.Effect<void, PreviewStopLocalServerError>;
     /**
      * Whether any of `threadIds` owns a listening local server started by an agent (not a terminal).
+     * A scan that cannot read who listens answers `whenScanFails`, or false without it.
      */
-    // Whether one of these threads' agents left a server listening. A scan that cannot read who
-    // listens answers `whenScanFails`, or false without it.
     readonly hasAgentServerForThreads: (
       threadIds: ReadonlySet<ThreadId>,
       options?: { readonly whenScanFails: boolean },
@@ -760,7 +759,9 @@ export const make = Effect.gen(function* PortDiscoveryMake() {
       const environ = yield* fileSystem.readFileString(`/proc/${pid}/environ`).pipe(
         Effect.catch((error) => {
           // An exited process serves nothing. One that cannot be read could be an agent's.
-          if (error.reason._tag !== "NotFound") failedProbes += 1;
+          if (error.reason._tag !== "NotFound" && !isNoSuchProcess(error.reason.cause)) {
+            failedProbes += 1;
+          }
           return Effect.succeed(null);
         }),
       );
@@ -828,9 +829,18 @@ export const make = Effect.gen(function* PortDiscoveryMake() {
         ([pid, row]) => !processArguments.has(pid) && row.parent > 1,
       );
       if (unreadable.length > 0) {
+        // An owner these cannot find may be an agent's thread, so the scan has failed.
         const table = yield* ps(["-A", "-o", "pid=,ppid=,pgid="]).pipe(
-          Effect.map((result) => parseProcessTable(result.stdout)),
-          Effect.orElseSucceed(() => new Map<number, ProcessTableRow>()),
+          Effect.map((result) => {
+            if (probeFailed(result)) failedProbes += 1;
+            return parseProcessTable(result.stdout);
+          }),
+          Effect.catch(() =>
+            Effect.sync(() => {
+              failedProbes += 1;
+              return new Map<number, ProcessTableRow>();
+            }),
+          ),
         );
         const ancestors = new Map(
           unreadable.map(([pid, row]) => [
@@ -843,7 +853,12 @@ export const make = Effect.gen(function* PortDiscoveryMake() {
           ancestorPids.length === 0
             ? new Map<number, PsEnvironmentRow>()
             : yield* readRows(ancestorPids).pipe(
-                Effect.orElseSucceed(() => new Map<number, PsEnvironmentRow>()),
+                Effect.catch(() =>
+                  Effect.sync(() => {
+                    failedProbes += 1;
+                    return new Map<number, PsEnvironmentRow>();
+                  }),
+                ),
               );
         for (const [pid, row] of unreadable) {
           const owner = ancestors
