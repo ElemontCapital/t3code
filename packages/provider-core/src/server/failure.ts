@@ -133,7 +133,6 @@ function curatedCauseMessages(cause: unknown): {
   const seen = new Set<unknown>();
   let category: (typeof PROVIDER_FAILURE_CATEGORIES)[string];
   let reason: string | undefined;
-  let unsent = false;
   const categoryMessage = () => {
     if (category === undefined) return undefined;
     return reason
@@ -187,7 +186,8 @@ function curatedCauseMessages(cause: unknown): {
         case "CodexRequestNotSentError": {
           const known = stringField(cause, "message");
           if (known) return { known, category: categoryMessage() };
-          unsent = true;
+          category = PROVIDER_FAILURE_CATEGORIES.ProviderAdapterTurnStartError;
+          reason = undefined;
           break;
         }
         case "CodexAppServerRequestError": {
@@ -239,14 +239,8 @@ function curatedCauseMessages(cause: unknown): {
         case "AcpProcessExitedError":
         case "CodexAppServerProcessExitedError": {
           const exit = `provider process exited${processExitStatus(cause)}`;
-          const summary = unsent ? "Your message was not sent" : category?.summary;
-          const stage = summary === undefined ? `The ${exit}` : `${summary}: the ${exit}`;
-          const guidance = providerProcessExitGuidance(
-            (cause as Record<string, unknown>).stderr,
-            unsent
-              ? "Check the server logs for the provider's output, then send it again."
-              : undefined,
-          );
+          const stage = category === undefined ? `The ${exit}` : `${category.summary}: the ${exit}`;
+          const guidance = providerProcessExitGuidance((cause as Record<string, unknown>).stderr);
           return {
             known: `${stage}. ${guidance}`,
             category: categoryMessage(),

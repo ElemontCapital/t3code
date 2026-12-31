@@ -94,8 +94,8 @@ const decodeTurnCompletedNotification = Schema.decodeEffect(
   CodexSchema.V2TurnCompletedNotification,
 );
 
-const UNSENT_AFTER_EXIT =
-  "Your message was not sent: the provider process exited with code 17. Check the server logs for the provider's output, then send it again.";
+const NOT_STARTED_AFTER_EXIT =
+  "The provider could not start this turn: the provider process exited with code 17. Check the server logs for the provider's output, then retry the turn.";
 
 describe("CodexAdapter context usage", () => {
   it("uses the current context rather than cumulative processed tokens", () => {
@@ -1942,7 +1942,7 @@ describe("CodexAdapter session lifecycle & initialize", () => {
       yield* TestClock.adjust("150 seconds");
       assert.equal(
         makeProviderFailure({ cause: yield* Fiber.join(next) }).message,
-        "Codex added this message to a turn that was already being stopped. Send it again.",
+        "Codex added this to a turn that was already being stopped. Try again.",
       );
     }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
   );
@@ -2898,7 +2898,7 @@ describe("CodexAdapter session lifecycle & initialize", () => {
         const failure = yield* Fiber.join(next);
         assert.equal(
           Exit.isFailure(failure) ? makeProviderFailure({ cause: failure.cause }).message : "",
-          "Codex added this message to a turn that was already being stopped. Send it again.",
+          "Codex added this to a turn that was already being stopped. Try again.",
         );
       }
       assert.notInclude(interrupts, "ended-turn");
@@ -2952,7 +2952,7 @@ describe("CodexAdapter session lifecycle & initialize", () => {
         const failure = yield* Fiber.join(starting);
         assert.equal(
           makeProviderFailure({ cause: failure }).message,
-          "T3 unloaded this thread before your message was sent. Send it again.",
+          "T3 unloaded this thread before this turn started. Try again.",
         );
         // The agent got nothing, so history staged for the message is sent with the next one.
         assert.isTrue(
@@ -3089,8 +3089,8 @@ describe("CodexAdapter session lifecycle & initialize", () => {
         assert.match(
           makeProviderFailure({ cause: failure }).message,
           how === "is unloaded"
-            ? /^T3 unloaded this thread before your message was sent\. Send it again\.$/
-            : /^Your message was not sent\. Codex app-server .+ Send it again\.$/,
+            ? /^T3 unloaded this thread before this turn started\. Try again\.$/
+            : /^Codex did not start this turn\. Codex app-server .+ Try again\.$/,
         );
         assert.isFalse(
           controller.requests().some(({ method }) => method === "thread/inject_items"),
@@ -3169,8 +3169,8 @@ describe("CodexAdapter session lifecycle & initialize", () => {
         assert.equal(
           makeProviderFailure({ cause: failure }).message,
           how === "is overloaded"
-            ? "Your message was not sent, because Codex was overloaded. Send it again."
-            : "Your message was not sent. Codex app-server was retired and accepts no new work. Send it again.",
+            ? "Codex did not start this turn, because it was overloaded. Try again."
+            : "Codex did not start this turn. Codex app-server was retired and accepts no new work. Try again.",
         );
         assert.equal(
           controller.requests().some(({ method }) => method === "thread/inject_items"),
@@ -3227,10 +3227,12 @@ describe("CodexAdapter session lifecycle & initialize", () => {
     { what: "a message", how: "crashes", during: "thread/unarchive" },
     { what: "a wake", how: "closes", during: "thread/goal/get" },
     { what: "a wake", how: "crashes", during: "thread/goal/get" },
+    { what: "a continued run", how: "closes", during: "config/read" },
+    { what: "a continued run", how: "crashes", during: "config/read" },
     { what: "/goal pause", how: "closes", during: "thread/goal/get" },
     { what: "/goal pause", how: "crashes", during: "thread/goal/get" },
   ] as const)(
-    "says $what was not sent when the session $how during the $during before it",
+    "says the turn did not start when the session $how during the $during before $what",
     ({ what, how, during }) =>
       Effect.gen(function* () {
         const reached = yield* Deferred.make<void>();
@@ -3259,37 +3261,41 @@ describe("CodexAdapter session lifecycle & initialize", () => {
           .requests()
           .filter(({ method }) => method === "turn/start").length;
         hold = true;
-        const starting = yield* harness.session
-          .startTurn({
-            ...first.turn.input,
-            message: {
-              ...first.turn.input.message,
-              messageId: MessageId.make("message-second"),
-              text: what === "/goal pause" ? what : "Hello",
-            },
-            runId: RunId.make("run-second"),
-            attemptId: RunAttemptId.make("attempt-second"),
-            rootNodeId: NodeId.make("node-second"),
-            runOrdinal: 2,
-            providerTurnOrdinal: 2,
-            providerThread: {
-              ...thread.currentProviderThread(),
-              ...(what === "a wake"
-                ? {
-                    goal: {
-                      objective: "Ship it",
-                      status: "paused" as const,
-                      tokensUsed: 10,
-                      tokenBudget: null,
-                      timeUsedSeconds: 3,
-                      resumeOnWake: true as const,
-                    },
-                  }
-                : {}),
-            },
-            onPromptOffer: Effect.sync(() => void (offers += 1)),
-          })
-          .pipe(Effect.flip, Effect.forkChild({ startImmediately: true }));
+        const input: ProviderAdapter.ProviderAdapterTurnInput = {
+          ...first.turn.input,
+          message: {
+            ...first.turn.input.message,
+            messageId: MessageId.make("message-second"),
+            text: what === "/goal pause" ? what : "Hello",
+          },
+          runId: RunId.make("run-second"),
+          attemptId: RunAttemptId.make("attempt-second"),
+          rootNodeId: NodeId.make("node-second"),
+          runOrdinal: 2,
+          providerTurnOrdinal: 2,
+          providerThread: {
+            ...thread.currentProviderThread(),
+            ...(what === "a wake"
+              ? {
+                  goal: {
+                    objective: "Ship it",
+                    status: "paused" as const,
+                    tokensUsed: 10,
+                    tokenBudget: null,
+                    timeUsedSeconds: 3,
+                    resumeOnWake: true as const,
+                  },
+                }
+              : {}),
+          },
+          onPromptOffer: Effect.sync(() => void (offers += 1)),
+        };
+        const { message, ...turnInput } = input;
+        const starting = yield* (
+          what === "a continued run"
+            ? harness.session.resumeTurn!({ ...turnInput, messageId: message.messageId })
+            : harness.session.startTurn(input)
+        ).pipe(Effect.flip, Effect.forkChild({ startImmediately: true }));
         yield* Deferred.await(reached);
         if (how === "closes") yield* Scope.close(session, Exit.void);
         else {
@@ -3302,12 +3308,12 @@ describe("CodexAdapter session lifecycle & initialize", () => {
         }
         const failure = makeProviderFailure({ cause: yield* Fiber.join(starting) });
         if (how === "crashes") {
-          assert.equal(failure.message, UNSENT_AFTER_EXIT);
+          assert.equal(failure.message, NOT_STARTED_AFTER_EXIT);
           assert.equal(failure.code, "process_exited");
         } else {
           assert.match(
             failure.message,
-            /^Your message was not sent\. Codex app-server .+ Send it again\.$/,
+            /^Codex did not start this turn\. Codex app-server .+ Try again\.$/,
           );
         }
         assert.equal(offers, 0);
@@ -3327,59 +3333,63 @@ describe("CodexAdapter session lifecycle & initialize", () => {
     { text: "/goal pause", how: "crashes" },
     { text: "history", how: "crashes" },
     { text: "Hello", how: "gets unreadable output" },
-  ] as const)("says a waiting $text was not sent when the session $how", ({ text, how }) =>
-    Effect.gen(function* () {
-      const sent = yield* Deferred.make<void>();
-      const failed = yield* Deferred.make<never, CodexError.CodexAppServerError>();
-      const session = yield* Scope.make();
-      const { harness, thread, controller } = yield* openCodexHarness({
-        scenario: `${how}-before-${text}`.replace(/\W+/gu, "-"),
-        client: {
-          onRequest: (method, _params, _ctrl, fallback) =>
-            method === "thread/resume"
-              ? Deferred.succeed(sent, undefined).pipe(Effect.andThen(Deferred.await(failed)))
-              : fallback(),
-        },
-      }).pipe(Scope.provide(session));
-      const resuming = yield* harness.session
-        .resumeThread({ providerThread: thread.currentProviderThread() })
-        .pipe(Effect.forkChild({ startImmediately: true }));
-      yield* Deferred.await(sent);
-      yield* Fiber.interrupt(resuming);
-      const waiting = yield* Effect.asVoid<unknown, ProviderAdapter.ProviderAdapterError, never>(
-        text === "/compact"
-          ? thread.compact()
-          : text === "history"
-            ? harness.session.injectHistory!({
-                providerThread: thread.currentProviderThread(),
-                context: "Historical conversation",
-                messages: [],
-              })
-            : thread.startTurn(text),
-      ).pipe(Effect.flip, Effect.forkChild({ startImmediately: true }));
-      yield* TestClock.adjust("1 second");
-      if (how !== "closes") {
-        const ended =
-          how === "crashes"
-            ? new CodexError.CodexAppServerProcessExitedError({ code: 17, pid: 52 })
-            : new CodexError.CodexAppServerProtocolParseError({ operation: "decode-wire-message" });
-        yield* controller.crash(ended);
-        yield* Deferred.fail(failed, ended);
-      } else yield* Scope.close(session, Exit.void);
-      const failure = makeProviderFailure({ cause: yield* Fiber.join(waiting) });
-      assert.equal(
-        failure.message,
-        {
-          closes:
-            "Your message was not sent. Codex app-server closed before it answered. Send it again.",
-          crashes: UNSENT_AFTER_EXIT,
-          "gets unreadable output":
-            "Your message was not sent. Codex app-server stopped. Send it again.",
-        }[how],
-      );
-      assert.equal(failure.code, how === "crashes" ? "process_exited" : null);
-      if (how !== "closes") yield* Scope.close(session, Exit.void);
-    }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
+  ] as const)(
+    "says the turn did not start when the session $how before a waiting $text",
+    ({ text, how }) =>
+      Effect.gen(function* () {
+        const sent = yield* Deferred.make<void>();
+        const failed = yield* Deferred.make<never, CodexError.CodexAppServerError>();
+        const session = yield* Scope.make();
+        const { harness, thread, controller } = yield* openCodexHarness({
+          scenario: `${how}-before-${text}`.replace(/\W+/gu, "-"),
+          client: {
+            onRequest: (method, _params, _ctrl, fallback) =>
+              method === "thread/resume"
+                ? Deferred.succeed(sent, undefined).pipe(Effect.andThen(Deferred.await(failed)))
+                : fallback(),
+          },
+        }).pipe(Scope.provide(session));
+        const resuming = yield* harness.session
+          .resumeThread({ providerThread: thread.currentProviderThread() })
+          .pipe(Effect.forkChild({ startImmediately: true }));
+        yield* Deferred.await(sent);
+        yield* Fiber.interrupt(resuming);
+        const waiting = yield* Effect.asVoid<unknown, ProviderAdapter.ProviderAdapterError, never>(
+          text === "/compact"
+            ? thread.compact()
+            : text === "history"
+              ? harness.session.injectHistory!({
+                  providerThread: thread.currentProviderThread(),
+                  context: "Historical conversation",
+                  messages: [],
+                })
+              : thread.startTurn(text),
+        ).pipe(Effect.flip, Effect.forkChild({ startImmediately: true }));
+        yield* TestClock.adjust("1 second");
+        if (how !== "closes") {
+          const ended =
+            how === "crashes"
+              ? new CodexError.CodexAppServerProcessExitedError({ code: 17, pid: 52 })
+              : new CodexError.CodexAppServerProtocolParseError({
+                  operation: "decode-wire-message",
+                });
+          yield* controller.crash(ended);
+          yield* Deferred.fail(failed, ended);
+        } else yield* Scope.close(session, Exit.void);
+        const failure = makeProviderFailure({ cause: yield* Fiber.join(waiting) });
+        assert.equal(
+          failure.message,
+          {
+            closes:
+              "Codex did not start this turn. Codex app-server closed before it answered. Try again.",
+            crashes: NOT_STARTED_AFTER_EXIT,
+            "gets unreadable output":
+              "Codex did not start this turn. Codex app-server stopped. Try again.",
+          }[how],
+        );
+        assert.equal(failure.code, how === "crashes" ? "process_exited" : null);
+        if (how !== "closes") yield* Scope.close(session, Exit.void);
+      }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
   );
 
   it.effect.each([
@@ -3413,8 +3423,8 @@ describe("CodexAdapter session lifecycle & initialize", () => {
       assert.equal(
         makeProviderFailure({ cause: yield* Fiber.join(waiting) }).message,
         how === "crashes"
-          ? UNSENT_AFTER_EXIT
-          : "Your message was not sent. Codex app-server closed before it answered. Send it again.",
+          ? NOT_STARTED_AFTER_EXIT
+          : "Codex did not start this turn. Codex app-server closed before it answered. Try again.",
       );
       assert.equal(sends(), before);
       if (how === "crashes") yield* Scope.close(session, Exit.void);
@@ -3436,42 +3446,247 @@ describe("CodexAdapter session lifecycle & initialize", () => {
       assert.isDefined(starting.pollUnsafe());
       assert.match(
         makeProviderFailure({ cause: yield* Fiber.join(starting) }).message,
-        /^Your message was not sent\. .+ Send it again\.$/,
+        /^Codex did not start this turn\. .+ Try again\.$/,
       );
     }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
   );
 
   it.effect.each([
-    { text: "Hello", refused: "turn/start" },
-    { text: "/compact", refused: "thread/compact/start" },
-    { text: "/goal pause", refused: "thread/goal/set" },
-    { text: "/goal clear", refused: "thread/goal/clear" },
-  ])("says $text was not sent when Codex is too overloaded to take it", ({ text, refused }) =>
+    { what: "Hello", refused: "turn/start" },
+    { what: "a continued run", refused: "turn/start" },
+    { what: "/goal Ship it", refused: "turn/start" },
+    { what: "/goal resume", refused: "turn/start" },
+    { what: "/compact", refused: "thread/compact/start" },
+    { what: "/goal pause", refused: "thread/goal/set" },
+    { what: "/goal clear", refused: "thread/goal/clear" },
+  ])(
+    "says the turn did not start when Codex is too overloaded to take $what",
+    ({ what, refused }) =>
+      Effect.gen(function* () {
+        let overloaded = false;
+        const goalOf = (params: unknown) => ({
+          goal: codexGoal((params as { readonly threadId: string }).threadId, "paused"),
+        });
+        const { harness, thread, controller } = yield* openCodexHarness({
+          scenario: `overloaded-${what}-${refused}`.replace(/\W+/gu, "-"),
+          client: {
+            onTurnStart: ({ threadId, turnId, controller }) =>
+              controller.completeTurn({ threadId, turnId, status: "completed" }),
+            onRequest: (method, params, _ctrl, fallback) =>
+              overloaded && method === refused
+                ? Effect.fail(codexRpcError(method, -32001, "Server overloaded; retry later."))
+                : method === "thread/goal/get" || method === "thread/goal/set"
+                  ? Effect.succeed(goalOf(params))
+                  : fallback(),
+          },
+        });
+        const { message, ...first } = (yield* thread.turn("First")).turn.input;
+        overloaded = true;
+        const failure = yield* Effect.asVoid<unknown, ProviderAdapter.ProviderAdapterError, never>(
+          what === "/compact"
+            ? thread.compact()
+            : what === "a continued run"
+              ? harness.session.resumeTurn!({ ...first, messageId: message.messageId })
+              : thread.startTurn(what),
+        ).pipe(Effect.flip);
+        assert.isTrue(
+          Predicate.hasProperty(failure, "cause") &&
+            Predicate.isTagged(failure.cause, "CodexRequestNotSentError"),
+        );
+        assert.equal(
+          makeProviderFailure({ cause: failure }).message,
+          "Codex did not start this turn, because it was overloaded. Try again.",
+        );
+        // The goal is set before its first turn starts.
+        assert.equal(
+          controller.requests().filter(({ method }) => method === "thread/goal/set").length,
+          what === "/goal Ship it" || what === "/goal pause" ? 1 : 0,
+        );
+      }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
+  );
+
+  it.effect("sends no compaction when the app-server ends as its last wait does", () =>
     Effect.gen(function* () {
-      const { thread } = yield* openCodexHarness({
-        scenario: `overloaded-${refused.replaceAll("/", "-")}`,
+      const interrupted = yield* Deferred.make<void>();
+      const { thread, controller, nativeThreadId } = yield* openCodexHarness({
+        scenario: "ended-as-compaction-wait-ends",
         client: {
-          onRequest: (method, params, _ctrl, fallback) =>
-            method === refused
-              ? Effect.fail(codexRpcError(method, -32001, "Server overloaded; retry later."))
-              : method === "thread/goal/get"
-                ? Effect.succeed({
-                    goal: codexGoal((params as { readonly threadId: string }).threadId, "active"),
-                  })
-                : fallback(),
+          onRequest: (method, params, ctrl, fallback) => {
+            if (method === "turn/start") {
+              return Effect.fail(
+                new CodexError.CodexAppServerProtocolParseError({
+                  operation: "decode-response-payload",
+                  method,
+                }),
+              );
+            }
+            if (method !== "turn/interrupt") return fallback();
+            const turn = params as { readonly threadId: string; readonly turnId: string };
+            return Deferred.succeed(interrupted, undefined).pipe(
+              Effect.andThen(ctrl.schedule(ctrl.completeTurn({ ...turn, status: "interrupted" }))),
+              Effect.as({}),
+            );
+          },
         },
       });
-      const failure = yield* Effect.asVoid(
-        text === "/compact" ? thread.compact() : thread.startTurn(text),
-      ).pipe(Effect.flip);
-      assert.isTrue(
-        Predicate.hasProperty(failure, "cause") &&
-          Predicate.isTagged(failure.cause, "CodexRequestNotSentError"),
+      // Codex may run the turn of a start whose answer T3 cannot read.
+      assert.isTrue(Exit.isFailure(yield* thread.startTurn("Hello").pipe(Effect.exit)));
+      const compacting = yield* thread
+        .compact()
+        .pipe(Effect.flip, Effect.forkChild({ startImmediately: true }));
+      yield* TestClock.adjust("1 second");
+      yield* controller.emitTurnStarted({ threadId: nativeThreadId(), turnId: "lost-turn" });
+      yield* Deferred.await(interrupted);
+      yield* TestClock.adjust("500 millis");
+      assert.isUndefined(compacting.pollUnsafe());
+      yield* controller.crash(
+        new CodexError.CodexAppServerProcessExitedError({ code: 17, pid: 52 }),
       );
+      yield* TestClock.adjust("1 second");
       assert.equal(
-        makeProviderFailure({ cause: failure }).message,
-        "Your message was not sent, because Codex was overloaded. Send it again.",
+        makeProviderFailure({ cause: yield* Fiber.join(compacting) }).message,
+        NOT_STARTED_AFTER_EXIT,
       );
+      assert.isFalse(controller.requests().some(({ method }) => method === "thread/compact/start"));
+    }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
+  );
+
+  it.effect.each([
+    { what: "steer", during: "a capacity retry", how: "closes" },
+    { what: "steer", during: "a capacity retry", how: "crashes" },
+    { what: "steer", during: "a goal between turns", how: "closes" },
+    { what: "steer", during: "a goal between turns", how: "crashes" },
+    { what: "Stop", during: "a turn Codex has not started", how: "closes" },
+    { what: "Stop", during: "a turn Codex has not started", how: "crashes" },
+  ] as const)("ends the wait of a $what during $during when the session $how", (test) =>
+    Effect.gen(function* () {
+      const { what, during, how } = test;
+      const session = yield* Scope.make();
+      const { harness, thread, controller } = yield* openCodexHarness({
+        scenario: `${what}-${during}-${how}`.replace(/\W+/gu, "-"),
+        client: {
+          onTurnStart: ({ threadId, turnId, controller }) =>
+            during === "a capacity retry"
+              ? controller.completeTurn({
+                  threadId,
+                  turnId,
+                  status: "failed",
+                  error: {
+                    message: "Selected model is at capacity.",
+                    codexErrorInfo: "serverOverloaded",
+                  },
+                })
+              : controller
+                  .emitGoalUpdated({ threadId, turnId, status: "active", tokensUsed: 10 })
+                  .pipe(
+                    Effect.andThen(
+                      controller.completeTurn({ threadId, turnId, status: "completed" }),
+                    ),
+                    Effect.andThen(
+                      controller.emitGoalUpdated({ threadId, status: "active", tokensUsed: 11 }),
+                    ),
+                  ),
+          onRequest: (method, _params, _ctrl, fallback) =>
+            method === "turn/start" && what === "Stop"
+              ? Effect.succeed({
+                  turn: {
+                    id: "queued-turn",
+                    items: [],
+                    itemsView: "notLoaded",
+                    status: "inProgress",
+                    error: null,
+                    startedAt: null,
+                    completedAt: null,
+                    durationMs: null,
+                  },
+                })
+              : fallback(),
+        },
+      }).pipe(Scope.provide(session));
+      const turn = yield* thread.startTurn("Work.");
+      if (during === "a capacity retry") {
+        yield* harness.awaitEventOf(
+          "turn_item.updated",
+          (event) => event.turnItem.type === "error" && event.turnItem.status === "running",
+        );
+      } else if (during === "a goal between turns") {
+        yield* harness.awaitEventOf(
+          "provider_thread.updated",
+          (event) => event.providerThread.goal?.tokensUsed === 11,
+        );
+      }
+      const waiting = yield* (
+        what === "Stop"
+          ? turn.interrupt().pipe(Effect.asVoid, Effect.exit)
+          : turn.steer("Hurry up.").pipe(Effect.asVoid, Effect.exit)
+      ).pipe(Effect.forkChild({ startImmediately: true }));
+      yield* TestClock.adjust("100 millis");
+      assert.isUndefined(waiting.pollUnsafe());
+      yield* how === "closes"
+        ? Scope.close(session, Exit.void)
+        : controller.crash(new CodexError.CodexAppServerProcessExitedError({ code: 17, pid: 52 }));
+      yield* TestClock.adjust("500 millis");
+      assert.isDefined(waiting.pollUnsafe());
+      if (what === "steer") assert.isTrue(Exit.isFailure(yield* Fiber.join(waiting)));
+      if (how === "crashes") yield* Scope.close(session, Exit.void);
+    }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
+  );
+
+  it.effect.each([
+    { what: "Stop", how: "closes" },
+    { what: "Stop", how: "crashes" },
+    { what: "unload after Stop", how: "closes" },
+    { what: "unload after Stop", how: "crashes" },
+  ] as const)("ends a $what during a retry's turn/start when the session $how", ({ what, how }) =>
+    Effect.gen(function* () {
+      let starts = 0;
+      const retried = yield* Deferred.make<void>();
+      const session = yield* Scope.make();
+      const { harness, thread, controller } = yield* openCodexHarness({
+        scenario: `${what}-in-retry-${how}`.replaceAll(" ", "-"),
+        client: {
+          onTurnStart: ({ threadId, turnId, controller }) =>
+            controller.completeTurn({
+              threadId,
+              turnId,
+              status: "failed",
+              error: {
+                message: "Selected model is at capacity.",
+                codexErrorInfo: "serverOverloaded",
+              },
+            }),
+          onRequest: (method, _params, _ctrl, fallback) =>
+            method === "turn/start" && (starts += 1) === 2
+              ? Deferred.succeed(retried, undefined).pipe(Effect.andThen(Effect.never))
+              : fallback(),
+        },
+      }).pipe(Scope.provide(session));
+      const turn = yield* thread.startTurn("Work.");
+      yield* harness.awaitEventOf(
+        "turn_item.updated",
+        (event) => event.turnItem.type === "error" && event.turnItem.status === "running",
+      );
+      yield* TestClock.adjust("5 seconds");
+      yield* Deferred.await(retried);
+      const stopping = yield* turn
+        .interrupt()
+        .pipe(Effect.exit, Effect.forkChild({ startImmediately: true }));
+      const unloading =
+        what === "Stop"
+          ? undefined
+          : yield* harness.session.unloadThread!({
+              providerThread: thread.currentProviderThread(),
+            }).pipe(Effect.exit, Effect.forkChild({ startImmediately: true }));
+      if (what === "Stop") {
+        yield* TestClock.adjust("100 millis");
+        assert.isUndefined(stopping.pollUnsafe());
+      }
+      yield* how === "closes"
+        ? Scope.close(session, Exit.void)
+        : controller.crash(new CodexError.CodexAppServerProcessExitedError({ code: 17, pid: 52 }));
+      yield* TestClock.adjust("500 millis");
+      assert.isDefined((unloading ?? stopping).pollUnsafe());
+      if (how === "crashes") yield* Scope.close(session, Exit.void);
     }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
   );
 

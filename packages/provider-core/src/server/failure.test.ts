@@ -135,7 +135,7 @@ it("preserves actionable T3 errors wrapped by turn startup", () => {
   );
   const notStarted = {
     _tag: "CodexTurnNotStartedError",
-    message: "T3 unloaded this thread before your message was sent. Send it again.",
+    message: "T3 unloaded this thread before this turn started. Try again.",
   };
   assert.equal(
     makeProviderFailure({

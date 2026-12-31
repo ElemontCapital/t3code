@@ -672,12 +672,11 @@ const CODEX_UNLOAD_INTERRUPT_WAIT = "2 seconds";
 const CODEX_LOST_TURN_SETTLE = "2 seconds";
 const CODEX_UNCONFIRMED_TURN =
   "Codex did not confirm that this turn stopped. Send your message again to check.";
-const CODEX_UNLOADED_BEFORE_START =
-  "T3 unloaded this thread before your message was sent. Send it again.";
+const CODEX_UNLOADED_BEFORE_START = "T3 unloaded this thread before this turn started. Try again.";
 const CODEX_UNLOADED_BEFORE_COMPACTION =
   "T3 unloaded this thread before Codex compacted it. Compact it again.";
 const CODEX_JOINED_STOPPED_TURN =
-  "Codex added this message to a turn that was already being stopped. Send it again.";
+  "Codex added this to a turn that was already being stopped. Try again.";
 // Session setup and turn start requests answer promptly, so this long without one needs a check.
 const CODEX_APP_SERVER_REQUEST_DEADLINE = "2 minutes";
 // One app-server serves every thread of the session, so retiring it ends all their turns. Past the
@@ -752,17 +751,20 @@ class CodexRequestNotSentError extends Schema.TaggedError<CodexRequestNotSentErr
   "CodexRequestNotSentError",
   { cause: Schema.Defect() },
 ) {
-  /** Empty when the cause has its own text, or none that is safe to show. */
+  /**
+   * Empty when the cause has its own text, or none that is safe to show. It names the turn, not a
+   * message: a continued run sends none, and `/goal` can have set the goal already.
+   */
   override get message() {
     const { cause } = this;
     if (isAppServerGoneError(cause)) {
-      return `Your message was not sent. ${cause.message} Send it again.`;
+      return `Codex did not start this turn. ${cause.message} Try again.`;
     }
     if (isConnectionLostError(cause)) {
-      return "Your message was not sent. Codex app-server stopped. Send it again.";
+      return "Codex did not start this turn. Codex app-server stopped. Try again.";
     }
     return isOverloadedError(cause)
-      ? "Your message was not sent, because Codex was overloaded. Send it again."
+      ? "Codex did not start this turn, because it was overloaded. Try again."
       : "";
   }
 }
@@ -3069,6 +3071,8 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
         const appServerGone = yield* Deferred.make<never, CodexAppServerClosedError>();
         const endWaits = Deferred.fail(appServerGone, new CodexAppServerClosedError());
         yield* Scope.addFinalizer(scope, endWaits);
+        const untilAppServerGone = <A>(wait: Deferred.Deferred<A>) =>
+          Effect.raceFirst(Deferred.await(wait), Deferred.await(appServerGone));
         const retireAppServer = (cause: unknown) =>
           Effect.suspend(() => {
             retired = true;
@@ -11098,8 +11102,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           // An orphan older than the deadline is stuck, and so is a call that waits for it.
           const age = (yield* Clock.currentTimeMillis) - orphan.since;
           if (age >= toMillis(CODEX_APP_SERVER_REQUEST_DEADLINE)) marker.stall();
-          const waited = yield* Deferred.await(orphan.ended).pipe(
-            Effect.raceFirst(Deferred.await(appServerGone)),
+          const waited = yield* untilAppServerGone(orphan.ended).pipe(
             Effect.timeoutOption(CODEX_APP_SERVER_REQUEST_DEADLINE),
             Effect.ensuring(marker.end),
           );
@@ -11291,9 +11294,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                       ),
                     )
                 ).pipe(
-                  // A retry resends no prompt.
-                  (answered) =>
-                    continuation === undefined ? overloadedAsUnsent(answered) : answered,
+                  overloadedAsUnsent,
                   Effect.flatMap(adoptStartedTurn),
                   // turn/started named this start's turn, so only the answer is missing. The run
                   // has its turn, and failing it would interrupt work that is under way.
@@ -12326,7 +12327,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               const providerTurnId =
                 held === undefined
                   ? latestTurnId
-                  : ((yield* Deferred.await(held.hold.next))?.providerTurnId ?? latestTurnId);
+                  : ((yield* untilAppServerGone(held.hold.next))?.providerTurnId ?? latestTurnId);
               let activeTurn = Array.from((yield* Ref.get(activeTurns)).values()).find(
                 (candidate) => candidate.providerTurnId === providerTurnId,
               );
@@ -12335,7 +12336,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                 activeTurn = startingRetry;
               }
               while (activeTurn?.turnRetryPending !== undefined) {
-                activeTurn = yield* Deferred.await(activeTurn.turnRetryPending);
+                activeTurn = yield* untilAppServerGone(activeTurn.turnRetryPending);
               }
               if (activeTurn === undefined) {
                 return yield* toProtocolError(
@@ -13009,7 +13010,9 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                 if (pendingRetry !== undefined) {
                   targets.push(
                     Effect.gen(function* () {
-                      const retry = yield* Deferred.await(pendingRetry);
+                      const retry = yield* untilAppServerGone(pendingRetry).pipe(
+                        Effect.orElseSucceed(() => undefined),
+                      );
                       if (
                         retry === undefined ||
                         trackedInterruptNativeTurnIds.has(retry.nativeTurnId)
@@ -13039,7 +13042,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                       }
                       // Null start timestamps ACK queued turns; interruption must wait for turn/started.
                       if (context.nativeStartReady !== undefined) {
-                        yield* Deferred.await(context.nativeStartReady);
+                        yield* untilAppServerGone(context.nativeStartReady);
                       }
                       if ((yield* Ref.get(activeTurns)).get(context.nativeTurnId) !== context) {
                         return;
