@@ -4019,11 +4019,13 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               );
             }
           });
+          // Marked from the side: restarting the wait would restart the queue's limit.
+          const stall = yield* Effect.sleep(CODEX_APP_SERVER_REQUEST_DEADLINE).pipe(
+            Effect.andThen(Effect.sync(marker.stall)),
+            Effect.forkChild,
+          );
           yield* answered.pipe(
-            Effect.timeoutOrElse({
-              duration: CODEX_APP_SERVER_REQUEST_DEADLINE,
-              orElse: () => Effect.sync(marker.stall).pipe(Effect.andThen(answered)),
-            }),
+            Effect.ensuring(Fiber.interrupt(stall)),
             Effect.ensuring(marker.end),
           );
         });
@@ -7580,13 +7582,18 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                 );
                 // The thread's next start waits for this turn to end.
                 yield* setOrphanTurn(payload.threadId, payload.turn.id);
+                const stopped =
+                  context.stopRequested === true ||
+                  context.stoppedStart === true ||
+                  (yield* Ref.get(interruptingNativeTurns)).has(payload.turn.id);
                 // Forked: this handler holds the permit finalizing takes.
                 yield* finalizeCodexTurn({
                   context,
                   nativeTurnId: context.nativeTurnId,
-                  status: "failed",
                   completedAt: yield* DateTime.now,
-                  failureMessage: CODEX_JOINED_STOPPED_TURN,
+                  ...(stopped
+                    ? { status: "interrupted" as const }
+                    : { status: "failed" as const, failureMessage: CODEX_JOINED_STOPPED_TURN }),
                 }).pipe(Effect.forkIn(scope));
                 return;
               }
@@ -7624,13 +7631,21 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
             if (pendingRootTurn !== undefined && pendingRootTurn.startSent !== false) {
               pendingRootTurn.announced = true;
               lostTurns.delete(payload.threadId);
-              yield* registerRootTurn({
+              const registered = yield* registerRootTurn({
                 ...pendingRootTurn,
                 nativeTurnId: payload.turn.id,
                 startedAt: codexTimestamp(payload.turn.startedAt),
               });
               const stopped = stoppedStarts.get(payload.threadId);
-              if (stopped?.pendingTurn !== pendingRootTurn) return;
+              if (stopped?.pendingTurn !== pendingRootTurn) {
+                // The unsubscribe is queued behind this start, so T3 can miss the turn's end.
+                if (pendingRootTurn.unloadSent) {
+                  yield* endUnheardTurn(payload.threadId, registered).pipe(
+                    Effect.forkIn(scope, { startImmediately: true }),
+                  );
+                }
+                return;
+              }
               // Stop came before this turn was named, so nothing else ends it.
               const claimed = yield* claimStoppedTurn(
                 payload.threadId,
@@ -7692,6 +7707,8 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               // This turn shows that Codex accepted a load whose run already ended.
               if (endedLoad !== undefined) endedLoad.loaded = true;
               yield* setOrphanTurn(payload.threadId, payload.turn.id);
+              const stopping = goalStops.has(payload.threadId);
+              const objective = goalsByNativeThread.get(payload.threadId)?.objective;
               yield* (
                 keepsGoal
                   ? Effect.void
@@ -7699,13 +7716,29 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                     ? endRestartLoad(payload.threadId, endedLoad, true)
                     : awaitThreadQueue(payload.threadId).pipe(
                         Effect.andThen(
-                          client
-                            .request("thread/goal/set", {
-                              threadId: payload.threadId,
-                              status: "paused",
-                            })
-                            // No caller can leave this one, so it takes the limit.
-                            .pipe(onThreadQueue("thread/goal/set", payload.threadId)),
+                          Effect.suspend(() => {
+                            const goal = goalsByNativeThread.get(payload.threadId);
+                            // A held queue delays the pause, so the goal can have moved on. A
+                            // Stop still pauses it.
+                            if (
+                              !stopping &&
+                              (goal?.status !== "active" || goal.objective !== objective)
+                            ) {
+                              return Effect.void;
+                            }
+                            return (
+                              client
+                                .request("thread/goal/set", {
+                                  threadId: payload.threadId,
+                                  status: "paused",
+                                })
+                                // No caller can leave this one, so it takes the limit.
+                                .pipe(
+                                  onThreadQueue("thread/goal/set", payload.threadId),
+                                  Effect.asVoid,
+                                )
+                            );
+                          }),
                         ),
                         Effect.catch((cause) =>
                           Effect.logWarning("orchestration-v2.codex-goal-pause-failed", {
@@ -9527,8 +9560,8 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
         });
 
         // Codex queues an unload's unsubscribe behind an unanswered turn/start, so T3 can miss
-        // every later report of a turn not yet announced. An interrupt that names no turn stops
-        // it, queued or running, and T3 ends it itself.
+        // the end of the turn it starts. An interrupt that names no turn stops it, queued or
+        // running, and T3 ends it itself.
         const endUnheardTurn = (nativeThreadId: string, context: ActiveCodexTurnContext) =>
           interruptNativeTurn(nativeThreadId, "").pipe(
             withAppServerDeadline(
@@ -10481,7 +10514,10 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
             Effect.catchTags({
               CodexAppServerRequestError: (cause) => {
                 if (/\bsession \S+ is archived\b|\bcodex unarchive\b/i.test(cause.errorMessage)) {
-                  return unarchiveNativeThread(threadId).pipe(Effect.andThen(resume));
+                  return awaitThreadQueue(threadId).pipe(
+                    Effect.andThen(unarchiveNativeThread(threadId)),
+                    Effect.andThen(resume),
+                  );
                 }
                 if (/\bthread \S+ is closing\b/i.test(cause.errorMessage)) {
                   const closing = threadClosings.get(threadId);

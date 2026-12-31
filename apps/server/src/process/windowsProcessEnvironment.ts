@@ -82,6 +82,8 @@ export const readNativeWindowsProcessEnvironments = (
     };
 
     const processes = new Map<number, WindowsProcessEnvironment>();
+    // Reported only by a read that finishes: after a failed one, PowerShell reads them all again.
+    const unread = new Set<number>();
     for (const pid of pids) {
       if (!Number.isInteger(pid) || pid <= 0 || processes.has(pid)) continue;
       const handle = load({
@@ -144,7 +146,7 @@ export const readNativeWindowsProcessEnvironments = (
             paramsType: [DataType.BigInt, DataType.U8Array],
             paramsValue: [handle, exitCode],
           }) as number;
-          if (known === 0 || exitCode.readUInt32LE(0) === STILL_ACTIVE) unreadable.add(pid);
+          if (known === 0 || exitCode.readUInt32LE(0) === STILL_ACTIVE) unread.add(pid);
         }
         load({
           library: KERNEL32,
@@ -155,6 +157,7 @@ export const readNativeWindowsProcessEnvironments = (
         });
       }
     }
+    for (const pid of unread) unreadable?.add(pid);
     return processes;
   } catch {
     return null;
