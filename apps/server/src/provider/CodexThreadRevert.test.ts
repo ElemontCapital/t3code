@@ -9,6 +9,17 @@ import {
   revertCodexThreadFromKnownTurns,
 } from "./CodexThreadRevert.ts";
 
+// Counts the requests the adapter would hold the thread's queue for.
+const countHeld = () => {
+  const held = { count: 0 };
+  const hold = <A, E, R>(request: Effect.Effect<A, E, R>) =>
+    Effect.suspend(() => {
+      held.count += 1;
+      return request;
+    });
+  return { held, hold };
+};
+
 const page = (
   id: number,
   cursor: string | null,
@@ -45,8 +56,11 @@ const page = (
 it.effect("finds the revert boundary across pages of newest-first turns", () =>
   Effect.gen(function* () {
     const client = yield* CodexClient.CodexAppServerClient;
-    const result = yield* revertCodexThread(client, "thread", 3).pipe(Effect.flip);
+    const { held, hold } = countHeld();
+    const result = yield* revertCodexThread(client, "thread", 3, hold).pipe(Effect.flip);
     assert.equal(result.message, "boundary reached");
+    // Codex does not queue thread/turns/list.
+    assert.equal(held.count, 1);
   }).pipe(
     Effect.provide(
       CodexReplay.layerReplay({
@@ -78,8 +92,12 @@ it.effect("finds the revert boundary across pages of newest-first turns", () =>
 it.effect("reverts from the turn just newer than the kept turn across pages", () =>
   Effect.gen(function* () {
     const client = yield* CodexClient.CodexAppServerClient;
-    const result = yield* revertCodexThreadAfterTurn(client, "thread", "kept", 1).pipe(Effect.flip);
+    const { held, hold } = countHeld();
+    const result = yield* revertCodexThreadAfterTurn(client, "thread", "kept", 1, hold).pipe(
+      Effect.flip,
+    );
     assert.equal(result.message, "boundary reached");
+    assert.equal(held.count, 1);
   }).pipe(
     Effect.provide(
       CodexReplay.layerReplay({
@@ -129,9 +147,17 @@ it.effect("fails instead of reverting when the kept turn is not in the thread", 
 it.effect("rewinds from the oldest known turn across pages and keeps older turns on retry", () =>
   Effect.gen(function* () {
     const client = yield* CodexClient.CodexAppServerClient;
-    const rewind = revertCodexThreadFromKnownTurns(client, "thread", ["first-t3", "second-t3"]);
+    const { held, hold } = countHeld();
+    const rewind = revertCodexThreadFromKnownTurns(
+      client,
+      "thread",
+      ["first-t3", "second-t3"],
+      hold,
+    );
     assert.equal((yield* rewind.pipe(Effect.flip)).message, "reverted");
     assert.equal((yield* rewind.pipe(Effect.flip)).message, "read only");
+    // The revert, then the read.
+    assert.equal(held.count, 2);
   }).pipe(
     Effect.provide(
       CodexReplay.layerReplay({

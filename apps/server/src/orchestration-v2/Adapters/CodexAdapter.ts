@@ -1692,6 +1692,8 @@ function isDuplicateFinalAnswer(context: ActiveCodexTurnContext, itemId: string,
 interface PendingCodexTurn {
   readonly turnInput: ProviderAdapter.ProviderAdapterTurnInput;
   readonly hasPrompt?: boolean;
+  // The second its turn/start was sent in.
+  sentSecond?: number;
 }
 
 /** A turn no run owns, until Codex reports its end. */
@@ -3404,6 +3406,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               readonly startSent?: boolean;
               // turn/started named this start's turn.
               announced?: boolean;
+              sentSecond?: number;
             }
           >(),
         );
@@ -3642,8 +3645,12 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
         // is dealt with the thread is not idle and starts no turn. After a lost one, the next
         // start first interrupts anything the thread still runs.
         const stoppedStarts = new Map<string, CodexStoppedStart>();
-        // By native thread, the second in which a lost turn/start was given up on.
-        const lostTurnCutoffs = new Map<string, number>();
+        // By native thread, for a lost turn/start: the seconds it was sent and given up in, which
+        // the start of its turn falls between, and the turns found to be it.
+        const lostTurns = new Map<
+          string,
+          { readonly from: number; readonly before: number; readonly ids: Set<string> }
+        >();
         // Stop can come before anything marks the turn, and it must not be retried meanwhile.
         const awaitsStoppedStart = (context: ActiveCodexTurnContext) => {
           const nativeThreadId = context.providerThread.nativeThreadRef?.nativeId;
@@ -5605,6 +5612,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               yield* client.raw
                 .request("thread/read", { threadId: input.nativeThreadId, includeTurns: false })
                 .pipe(
+                  onThreadQueue("thread/read", input.nativeThreadId),
                   Effect.flatMap(decodeCodexChildThread),
                   Effect.map((response): typeof CodexChildSelection.Type | null =>
                     response.thread.id === input.nativeThreadId && response.thread.model?.trim()
@@ -7497,6 +7505,8 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           Effect.gen(function* () {
             const context = (yield* Ref.get(activeTurns)).get(payload.turn.id);
             if (context !== undefined) {
+              // Codex has moved past any lost start once it reports a turn T3 knows.
+              lostTurns.delete(payload.threadId);
               if (context.nativeStartReady !== undefined) {
                 yield* Deferred.succeed(context.nativeStartReady, undefined);
               }
@@ -7509,8 +7519,15 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               yield* interrupt.pipe(Effect.forkIn(scope));
               return;
             }
-            const cutoff = lostTurnCutoffs.get(payload.threadId);
-            if (cutoff !== undefined && (payload.turn.startedAt ?? cutoff) < cutoff) {
+            const lost = lostTurns.get(payload.threadId);
+            const beganAt = payload.turn.startedAt;
+            if (
+              lost !== undefined &&
+              beganAt != null &&
+              beganAt >= lost.from &&
+              beganAt < lost.before
+            ) {
+              lost.ids.add(payload.turn.id);
               yield* interruptNativeTurn(payload.threadId, payload.turn.id).pipe(
                 Effect.ignore,
                 Effect.forkIn(scope),
@@ -7521,6 +7538,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
             // A turn that starts before the run's turn/start is sent is not the run's turn.
             if (pendingRootTurn !== undefined && pendingRootTurn.startSent !== false) {
               pendingRootTurn.announced = true;
+              lostTurns.delete(payload.threadId);
               yield* registerRootTurn({
                 ...pendingRootTurn,
                 nativeTurnId: payload.turn.id,
@@ -7600,6 +7618,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                           status: "paused",
                         })
                         .pipe(
+                          onThreadQueue("thread/goal/set", payload.threadId),
                           Effect.catch((cause) =>
                             Effect.logWarning("orchestration-v2.codex-goal-pause-failed", {
                               cause,
@@ -10351,9 +10370,9 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
             const pending = threadClosings.get(nativeThreadId);
             const closing = pending ?? Deferred.makeUnsafe<void>();
             threadClosings.set(nativeThreadId, closing);
-            const { status } = yield* client.request("thread/unsubscribe", {
-              threadId: nativeThreadId,
-            });
+            const { status } = yield* client
+              .request("thread/unsubscribe", { threadId: nativeThreadId })
+              .pipe(onThreadQueue("thread/unsubscribe", nativeThreadId));
             if (status === "notLoaded" || (status === "notSubscribed" && pending === undefined)) {
               if (threadClosings.get(nativeThreadId) === closing) {
                 threadClosings.delete(nativeThreadId);
@@ -10466,6 +10485,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               hasPrompt: codexInput.length > 0,
               startSent: false,
               announced: false,
+              sentSecond: 0,
             };
             yield* Ref.update(pendingRootTurns, (current) => {
               const updated = new Map(current);
@@ -10629,11 +10649,12 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               Effect.catchIf(isCodexThreadNotFoundError, () => Effect.void),
             );
           }
-          // A turn that began before this second is the lost start's, however late it is reported.
-          lostTurnCutoffs.set(
-            threadId,
-            Math.floor(DateTime.toEpochMillis(yield* DateTime.now) / 1000),
-          );
+          // A turn that began meanwhile is the lost start's, however late it is reported.
+          lostTurns.set(threadId, {
+            from: stopped.pendingTurn.sentSecond ?? 0,
+            before: Math.floor(DateTime.toEpochMillis(yield* DateTime.now) / 1000),
+            ids: new Set(),
+          });
         });
         // Codex answers a thread's requests in order, so a turn a stopped turn/start began is
         // dealt with before this thread's next one.
@@ -10773,6 +10794,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
             }
             pendingTurn.hasPrompt = input.length > 0;
             pendingTurn.startSent = true;
+            pendingTurn.sentSecond = Math.floor(DateTime.toEpochMillis(yield* DateTime.now) / 1000);
             const turnTrigger = pendingTurn.hasPrompt ? codexTurnTrigger(turnInput) : undefined;
             const adoptStartedTurn = Effect.fnUntraced(function* (
               started: CodexSchema.V2TurnStartResponse,
@@ -10788,6 +10810,14 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                   driver: CODEX_PROVIDER,
                   detail:
                     "Codex returned a turn belonging to an earlier run. Stop the existing turn before retrying this message.",
+                });
+              }
+              // Codex adds a prompt to a turn still running, and T3 had given that one up.
+              if (lostTurns.get(threadId)?.ids.has(started.turn.id)) {
+                return yield* new ProviderAdapter.ProviderAdapterProtocolError({
+                  driver: CODEX_PROVIDER,
+                  detail:
+                    "Codex added this message to a turn that was already being stopped. Send it again.",
                 });
               }
               // A turn/started notification may have registered and completed this turn already.
@@ -10930,16 +10960,14 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               });
               return yield* restoreWake;
             }
-            const { goal } = yield* client.request("thread/goal/set", {
-              threadId,
-              status: "active",
-            });
+            const { goal } = yield* client
+              .request("thread/goal/set", { threadId, status: "active" })
+              .pipe(onThreadQueue("thread/goal/set", threadId));
             goalsByNativeThread.set(threadId, providerGoalFromCodex(goal));
             if (activation.stopped) {
-              const paused = yield* client.request("thread/goal/set", {
-                threadId,
-                status: "paused",
-              });
+              const paused = yield* client
+                .request("thread/goal/set", { threadId, status: "paused" })
+                .pipe(onThreadQueue("thread/goal/set", threadId));
               goalsByNativeThread.set(threadId, providerGoalFromCodex(paused.goal));
             }
           }).pipe(
@@ -11107,13 +11135,12 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
             const threadId = yield* getNativeThreadId(turnInput.providerThread);
             yield* awaitThreadQueue(threadId);
             rootProviderThreads.set(threadId, turnInput.providerThread);
-            const readGoal = client
-              .request("thread/goal/get", { threadId })
-              .pipe(
-                Effect.map((response) =>
-                  response.goal == null ? null : providerGoalFromCodex(response.goal),
-                ),
-              );
+            const readGoal = client.request("thread/goal/get", { threadId }).pipe(
+              onThreadQueue("thread/goal/get", threadId),
+              Effect.map((response) =>
+                response.goal == null ? null : providerGoalFromCodex(response.goal),
+              ),
+            );
             const current = yield* readGoal;
             recordNativeGoal(threadId, current);
             if (command.type === "show") {
@@ -11125,7 +11152,9 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
             goalsPausedForWake.delete(threadId);
             restartLoads.delete(threadId);
             if (command.type === "clear") {
-              const { cleared } = yield* client.request("thread/goal/clear", { threadId });
+              const { cleared } = yield* client
+                .request("thread/goal/clear", { threadId })
+                .pipe(onThreadQueue("thread/goal/clear", threadId));
               goalsByNativeThread.set(threadId, null);
               return yield* completeGoalCommandTurn(turnInput, cleared ? null : "No goal is set.");
             }
@@ -11133,23 +11162,28 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               return yield* completeGoalCommandTurn(turnInput, "No goal is set.");
             }
             if (command.type === "pause") {
-              const { goal } = yield* client.request("thread/goal/set", {
-                threadId,
-                status: "paused",
-              });
+              const { goal } = yield* client
+                .request("thread/goal/set", { threadId, status: "paused" })
+                .pipe(onThreadQueue("thread/goal/set", threadId));
               goalsByNativeThread.set(threadId, providerGoalFromCodex(goal));
               return yield* completeGoalCommandTurn(turnInput, null);
             }
             const hold = command.type === "set" ? holdGoalUpdates(threadId) : undefined;
             yield* Effect.gen(function* () {
               if (command.type === "set") {
-                if (current !== null) yield* client.request("thread/goal/clear", { threadId });
+                if (current !== null) {
+                  yield* client
+                    .request("thread/goal/clear", { threadId })
+                    .pipe(onThreadQueue("thread/goal/clear", threadId));
+                }
                 // Keep paused until our turn starts so Codex cannot start one first.
-                const { goal } = yield* client.request("thread/goal/set", {
-                  threadId,
-                  objective: command.objective,
-                  status: "paused",
-                });
+                const { goal } = yield* client
+                  .request("thread/goal/set", {
+                    threadId,
+                    objective: command.objective,
+                    status: "paused",
+                  })
+                  .pipe(onThreadQueue("thread/goal/set", threadId));
                 goalsByNativeThread.set(threadId, providerGoalFromCodex(goal));
               }
               // A bare objective gets echoed back, and "start this goal" gets a
@@ -11336,6 +11370,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           const applied = yield* client
             .request("thread/settings/update", { threadId, serviceTier })
             .pipe(
+              onThreadQueue("thread/settings/update", threadId),
               Effect.as(true),
               Effect.catch((cause) =>
                 Effect.logWarning("orchestration-v2.codex-service-tier-update-failed", {
@@ -11617,6 +11652,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               );
               // Clear on interruption; a late turn/started must not be adopted after an interrupted start.
               yield* client.request("thread/compact/start", { threadId }).pipe(
+                onThreadQueue("thread/compact/start", threadId),
                 Effect.onError(() =>
                   Ref.update(pendingRootTurns, (current) => {
                     const next = new Map(current);
@@ -11870,6 +11906,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                   threadId,
                 })
                 .pipe(
+                  onThreadQueue("turn/steer", threadId),
                   // A steer Codex did not take is not waiting to be read; the caller handles the
                   // failure. One the orchestrator requeues is reported unread instead.
                   Effect.onError(() =>
@@ -11994,6 +12031,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                 }
                 if (!archivedThreads.has(nativeThreadId)) {
                   yield* client.request("thread/archive", { threadId: nativeThreadId }).pipe(
+                    onThreadQueue("thread/archive", nativeThreadId),
                     Effect.tapError((cause) =>
                       Effect.sync(() => {
                         if (
@@ -12029,6 +12067,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               // The unloaded thread has nothing queued that still matters.
               const abandoned = abandonedRequests.get(nativeThreadId);
               abandonedRequests.delete(nativeThreadId);
+              lostTurns.delete(nativeThreadId);
               for (const [answered, { forget }] of abandoned ?? []) {
                 yield* Deferred.succeed(answered, undefined);
                 yield* forget;
@@ -12820,7 +12859,11 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               const threadId = yield* getNativeThreadId(threadInput.providerThread);
               yield* awaitThreadQueue(threadId);
               const response = yield* ensureInitialized.pipe(
-                Effect.andThen(client.request("thread/read", { threadId, includeTurns: true })),
+                Effect.andThen(
+                  client
+                    .request("thread/read", { threadId, includeTurns: true })
+                    .pipe(onThreadQueue("thread/read", threadId)),
+                ),
               );
               return {
                 providerThread: {
@@ -12979,7 +13022,11 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               // Stopping those took a while.
               yield* awaitThreadQueue(threadId);
               const { historyMode, loaded, cwd } = yield* ensureInitialized.pipe(
-                Effect.andThen(readCodexThreadHistoryMetadata(client.raw, threadId)),
+                Effect.andThen(
+                  readCodexThreadHistoryMetadata(client.raw, threadId).pipe(
+                    onThreadQueue("thread/read", threadId),
+                  ),
+                ),
               );
               if (historyMode !== "paginated") {
                 return yield* new ProviderAdapter.ProviderAdapterRollbackThreadError({
@@ -13013,8 +13060,19 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               const response = yield* ensureInitialized.pipe(
                 Effect.andThen(
                   keptNativeTurnId === null
-                    ? revertCodexThreadFromKnownTurns(client, threadId, nativeTurnIds)
-                    : revertCodexThreadAfterTurn(client, threadId, keptNativeTurnId, numTurns),
+                    ? revertCodexThreadFromKnownTurns(
+                        client,
+                        threadId,
+                        nativeTurnIds,
+                        onThreadQueue("thread/revert", threadId),
+                      )
+                    : revertCodexThreadAfterTurn(
+                        client,
+                        threadId,
+                        keptNativeTurnId,
+                        numTurns,
+                        onThreadQueue("thread/revert", threadId),
+                      ),
                 ),
               );
               turnTokenUsageByThread.delete(threadId);
@@ -13085,7 +13143,9 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                     : { runtimePolicy: threadInput.runtimePolicy }),
                 }),
               });
-              const fork = awaitThreadQueue(threadId).pipe(Effect.andThen(sendFork));
+              const fork = awaitThreadQueue(threadId).pipe(
+                Effect.andThen(sendFork.pipe(onThreadQueue("thread/fork", threadId))),
+              );
               const response = yield* ensureInitialized.pipe(
                 Effect.andThen(
                   fork.pipe(
@@ -13115,7 +13175,11 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               let forkedThread = response.thread;
               if (boundary.rollbackTurnCount > 0) {
                 const { historyMode } = yield* ensureInitialized.pipe(
-                  Effect.andThen(readCodexThreadHistoryMetadata(client.raw, response.thread.id)),
+                  Effect.andThen(
+                    readCodexThreadHistoryMetadata(client.raw, response.thread.id).pipe(
+                      onThreadQueue("thread/read", response.thread.id),
+                    ),
+                  ),
                 );
                 if (historyMode !== "paginated") {
                   return yield* new ProviderAdapter.ProviderAdapterForkThreadError({
@@ -13126,7 +13190,12 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                 }
                 forkedThread = (yield* ensureInitialized.pipe(
                   Effect.andThen(
-                    revertCodexThread(client, response.thread.id, boundary.rollbackTurnCount),
+                    revertCodexThread(
+                      client,
+                      response.thread.id,
+                      boundary.rollbackTurnCount,
+                      onThreadQueue("thread/revert", response.thread.id),
+                    ),
                   ),
                   Effect.mapError(
                     (cause) =>

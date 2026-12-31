@@ -3580,6 +3580,90 @@ describe("CodexAdapter session lifecycle & initialize", () => {
     }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
   );
 
+  // A caller that stops waiting leaves the request in Codex's queue for its thread.
+  it.effect.each([
+    "thread/unsubscribe",
+    "thread/archive",
+    "thread/read",
+    "thread/fork",
+    "thread/settings/update",
+    "turn/steer",
+    "thread/compact/start",
+    "thread/goal/get",
+    "thread/goal/clear",
+  ] as const)("holds the thread behind a %s its caller stops waiting for", (held) =>
+    Effect.gen(function* () {
+      const answer = yield* Deferred.make<void>();
+      const { harness, thread, controller } = yield* openCodexHarness({
+        scenario: `left-${held.replaceAll("/", "-")}`,
+        client: {
+          // A steer needs a turn that is still running.
+          ...(held === "turn/steer" ? { onTurnStart: () => Effect.void } : {}),
+          onRequest: (method, params, _ctrl, fallback) => {
+            if (method === held) return Deferred.await(answer).pipe(Effect.andThen(fallback()));
+            const { threadId } = params as { readonly threadId: string };
+            return method === "thread/goal/get"
+              ? Effect.succeed({ goal: codexGoal(threadId, "paused") })
+              : fallback();
+          },
+        },
+      });
+      const turn =
+        held === "turn/steer"
+          ? yield* thread.startTurn("Run a command.")
+          : (yield* thread.turn("Finish.")).turn;
+      yield* TestClock.adjust("1 second");
+      const providerThread = thread.currentProviderThread();
+      const calls = {
+        "thread/unsubscribe": () =>
+          Effect.asVoid(harness.session.unloadThread!({ providerThread })),
+        "thread/archive": () =>
+          Effect.asVoid(harness.session.unloadThread!({ providerThread, archive: true })),
+        "thread/read": () => Effect.asVoid(harness.session.readThreadSnapshot({ providerThread })),
+        "thread/fork": () =>
+          Effect.asVoid(
+            harness.session.forkThread({
+              sourceProviderThread: providerThread,
+              targetThreadId: ThreadId.make("thread-forked"),
+            }),
+          ),
+        "thread/settings/update": () =>
+          harness.session.applyModelSelection!({
+            providerThread,
+            modelSelection: {
+              ...CODEX_TEST_MODEL_SELECTION,
+              options: [{ id: "serviceTier", value: "fast" }],
+            },
+          }),
+        "turn/steer": () => Effect.asVoid(turn.steer("Hurry up.")),
+        "thread/compact/start": () => Effect.asVoid(thread.compact()),
+        "thread/goal/get": () => Effect.asVoid(thread.startTurn("/goal")),
+        "thread/goal/clear": () => Effect.asVoid(thread.startTurn("/goal clear")),
+      };
+      const caller = yield* calls[held]().pipe(
+        Effect.exit,
+        Effect.forkChild({ startImmediately: true }),
+      );
+      yield* TestClock.adjust("1 second");
+      assert.isTrue(controller.requests().some(({ method }) => method === held));
+      yield* Fiber.interrupt(caller);
+      const before = controller.requests().length;
+      const resumed = () =>
+        controller
+          .requests()
+          .slice(before)
+          .some(({ method }) => method === "thread/resume");
+      yield* harness.session
+        .resumeThread({ providerThread })
+        .pipe(Effect.exit, Effect.forkChild({ startImmediately: true }));
+      yield* TestClock.adjust("1 second");
+      assert.isFalse(resumed());
+      yield* Deferred.succeed(answer, undefined);
+      yield* TestClock.adjust("1 second");
+      assert.isTrue(resumed());
+    }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
+  );
+
   it.effect("stops watching a stopped turn/start once its thread is unloaded", () =>
     Effect.gen(function* () {
       const { stuck, onRequest } = makeStuckStarts();
@@ -3875,8 +3959,6 @@ describe("CodexAdapter session lifecycle & initialize", () => {
                   processId: "4242",
                   status: "inProgress",
                 });
-              }
-              if (gaveUp.startsWith("a terminal") || gaveUp === "an exited command check") {
                 yield* controller.completeTurn({ threadId, turnId, status: "completed" });
               }
             }),
@@ -4950,6 +5032,188 @@ describe("CodexAdapter session lifecycle & initialize", () => {
         // Reported in time it ends as the stopped run's; later it belongs to no run.
         assert.equal(lost?.providerTurn.status, late ? undefined : "interrupted");
       }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
+  );
+
+  // Codex answers a turn/start with the running turn's id when it adds the prompt to that turn.
+  it.effect.each(["before", "after"] as const)(
+    "fails a start Codex adds to a lost turn that ends %s the answer",
+    (ends) =>
+      Effect.gen(function* () {
+        const failed = yield* Deferred.make<void>();
+        const interrupts: Array<string> = [];
+        let turnStarts = 0;
+        const { thread, controller, nativeThreadId } = yield* openCodexHarness({
+          scenario: `steered-into-lost-turn-${ends}`,
+          client: {
+            onRequest: (method, params, ctrl, fallback) => {
+              const { threadId, turnId } = params as {
+                readonly threadId: string;
+                readonly turnId?: string;
+              };
+              if (method === "turn/interrupt") {
+                interrupts.push(turnId!);
+                return Effect.succeed({});
+              }
+              if (method !== "turn/start" || (turnStarts += 1) > 2) return fallback();
+              if (turnStarts === 1) {
+                return Deferred.await(failed).pipe(
+                  Effect.andThen(
+                    Effect.fail(
+                      new CodexError.CodexAppServerProtocolParseError({
+                        operation: "decode-response-payload",
+                        method,
+                      }),
+                    ),
+                  ),
+                );
+              }
+              return ctrl.emitTurnStarted({ threadId, turnId: "lost-turn", startedAt: 0 }).pipe(
+                Effect.andThen(
+                  ends === "before"
+                    ? ctrl.completeTurn({ threadId, turnId: "lost-turn", status: "interrupted" })
+                    : Effect.void,
+                ),
+                Effect.as({
+                  turn: {
+                    id: "lost-turn",
+                    items: [],
+                    itemsView: "notLoaded",
+                    status: "inProgress",
+                    error: null,
+                    startedAt: null,
+                    completedAt: null,
+                    durationMs: null,
+                  },
+                }),
+              );
+            },
+          },
+        });
+        const starting = yield* thread
+          .startTurn("Run a command.")
+          .pipe(Effect.forkChild({ startImmediately: true }));
+        yield* TestClock.adjust("1 second");
+        yield* Fiber.interrupt(starting);
+        yield* Deferred.succeed(failed, undefined);
+        yield* TestClock.adjust("1 second");
+        const steered = yield* thread
+          .startTurn("Again")
+          .pipe(Effect.exit, Effect.forkChild({ startImmediately: true }));
+        yield* TestClock.adjust("3 seconds");
+        assert.isTrue(Exit.isFailure(yield* Fiber.join(steered)));
+        assert.include(interrupts, "lost-turn");
+        if (ends === "after") {
+          yield* controller.completeTurn({
+            threadId: nativeThreadId(),
+            turnId: "lost-turn",
+            status: "interrupted",
+          });
+        }
+        const next = yield* thread
+          .turn("Once more")
+          .pipe(Effect.forkChild({ startImmediately: true }));
+        yield* TestClock.adjust("3 seconds");
+        assert.equal((yield* Fiber.join(next)).terminal.status, "completed");
+      }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
+  );
+
+  // Only a turn that began between sending the lost start and giving it up can be its turn.
+  it.effect.each([
+    "the clock was set back",
+    "a later turn was seen",
+    "the thread was unloaded",
+  ] as const)("takes a turn for its own run when %s after a lost start", (after) =>
+    Effect.gen(function* () {
+      const setBack = after === "the clock was set back";
+      const seen = after === "a later turn was seen";
+      const failed = yield* Deferred.make<void>();
+      const interrupts: Array<string> = [];
+      let turnStarts = 0;
+      const { harness, thread, controller, nativeThreadId } = yield* openCodexHarness({
+        scenario: `after-lost-start-${after.replaceAll(" ", "-")}`,
+        client: {
+          onRequest: (method, params, ctrl, fallback) => {
+            const { threadId, turnId } = params as {
+              readonly threadId: string;
+              readonly turnId?: string;
+            };
+            if (method === "turn/interrupt") {
+              interrupts.push(turnId!);
+              return Effect.succeed({});
+            }
+            if (method !== "turn/start") return fallback();
+            turnStarts += 1;
+            if (turnStarts === 1) {
+              return Deferred.await(failed).pipe(
+                Effect.andThen(
+                  Effect.fail(
+                    new CodexError.CodexAppServerProtocolParseError({
+                      operation: "decode-response-payload",
+                      method,
+                    }),
+                  ),
+                ),
+              );
+            }
+            // The start that resolved the lost one is refused, so no turn of its own is seen.
+            if (turnStarts === 2 && after === "the thread was unloaded") {
+              return Effect.fail(codexRpcError(method, -32600, "Refused."));
+            }
+            if (turnStarts !== (setBack ? 2 : 3)) return fallback();
+            // Announced before its start is answered.
+            return ctrl
+              .emitTurnStarted({ threadId, turnId: "own-turn", startedAt: setBack ? 10 : 100 })
+              .pipe(
+                Effect.as({
+                  turn: {
+                    id: "own-turn",
+                    items: [],
+                    itemsView: "notLoaded",
+                    status: "inProgress",
+                    error: null,
+                    startedAt: null,
+                    completedAt: null,
+                    durationMs: null,
+                  },
+                }),
+              );
+          },
+        },
+      });
+      yield* TestClock.adjust("100 seconds");
+      const starting = yield* thread
+        .startTurn("Run a command.")
+        .pipe(Effect.forkChild({ startImmediately: true }));
+      yield* TestClock.adjust("1 second");
+      yield* Fiber.interrupt(starting);
+      yield* Deferred.succeed(failed, undefined);
+      yield* TestClock.adjust("1 second");
+      if (after === "the thread was unloaded") {
+        const refused = yield* thread
+          .startTurn("Again")
+          .pipe(Effect.exit, Effect.forkChild({ startImmediately: true }));
+        yield* TestClock.adjust("3 seconds");
+        assert.isTrue(Exit.isFailure(yield* Fiber.join(refused)));
+        yield* harness.session.unloadThread!({ providerThread: thread.currentProviderThread() });
+      }
+      if (seen) {
+        const between = yield* thread
+          .turn("Again")
+          .pipe(Effect.forkChild({ startImmediately: true }));
+        yield* TestClock.adjust("3 seconds");
+        assert.equal((yield* Fiber.join(between)).terminal.status, "completed");
+      }
+      const own = yield* thread.turn("Own").pipe(Effect.forkChild({ startImmediately: true }));
+      yield* TestClock.adjust("3 seconds");
+      yield* controller.completeTurn({
+        threadId: nativeThreadId(),
+        turnId: "own-turn",
+        status: "completed",
+      });
+      yield* TestClock.adjust("1 second");
+      assert.equal((yield* Fiber.join(own)).terminal.status, "completed");
+      assert.notInclude(interrupts, "own-turn");
+    }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
   );
 
   // The run still waits for the answer here, so no Stop guards a turn T3 cannot name.
