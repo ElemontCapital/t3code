@@ -767,13 +767,17 @@ it.layer(NodeServices.layer)("effect-codex-app-server protocol", (it) => {
         terminationError: Effect.succeed(exitError),
       });
 
-      const failure = yield* transport.request("initialize", {}).pipe(
-        Effect.match({
-          onFailure: (error) => error,
-          onSuccess: () => assert.fail("Expected the exited process to fail the request"),
+      assert.isFalse(yield* transport.terminated);
+      const terminated = yield* transport.request("initialize", {}).pipe(
+        Effect.matchEffect({
+          onFailure: (error) => {
+            assert.strictEqual(error, exitError);
+            return transport.terminated;
+          },
+          onSuccess: () => Effect.die("Expected the exited process to fail the request"),
         }),
       );
-      assert.strictEqual(failure, exitError);
+      assert.isTrue(terminated);
     }),
   );
 });

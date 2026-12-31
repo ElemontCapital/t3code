@@ -61,7 +61,7 @@ export const deliverContextHandoffs = Effect.fn("orchestrationV2.deliverContextH
     readonly budget: number | Effect.Effect<number, BudgetError>;
     readonly deferInline?: boolean;
     readonly alreadyDeliveredItemIds: ReadonlySet<string>;
-    /** Calls onSend right before the history is sent; an interruption before that delivered nothing. */
+    /** Calls onSend right before the history is sent; interrupted before that, none was. */
     readonly inject?: (
       history: ProviderAdapter.ProviderAdapterHistoricalContext,
       onSend: () => void,

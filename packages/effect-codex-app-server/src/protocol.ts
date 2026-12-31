@@ -76,6 +76,8 @@ export interface CodexAppServerPatchedProtocol {
   readonly incomingNotifications: Stream.Stream<CodexAppServerIncomingNotification>;
   readonly incomingRequests: Stream.Stream<CodexAppServerIncomingRequest>;
   readonly inbound: Effect.Effect<CodexAppServerInbound>;
+  /** True from before pending requests fail, so none of their callers sends another. */
+  readonly terminated: Effect.Effect<boolean>;
   readonly request: (
     method: string,
     payload?: unknown,
@@ -637,6 +639,7 @@ export const makeCodexAppServerPatchedProtocol = Effect.fn("makeCodexAppServerPa
       incomingNotifications: Stream.fromQueue(incomingNotifications),
       incomingRequests: Stream.fromQueue(incomingRequests),
       inbound: Effect.sync(() => ({ messages: incomingMessages, handling: handlingMethod })),
+      terminated: Ref.get(terminationFailure).pipe(Effect.map(Option.isSome)),
       request,
       notify,
       respond,

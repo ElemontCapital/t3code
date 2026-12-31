@@ -638,6 +638,7 @@ export const makeFakeCodexClient = Effect.fn("CodexFakeClient.make")(function* (
       respondError: () => Effect.void,
     },
     awaitTermination: Deferred.await(termination),
+    terminated: Deferred.isDone(termination),
     inbound: Effect.sync(() => ({ messages: inboundMessages, handling: options.handling?.() })),
     request: ((method, payload) =>
       dispatchRequest(method, payload)) as CodexClient.CodexAppServerClient["Service"]["request"],

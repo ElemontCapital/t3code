@@ -2186,7 +2186,7 @@ describe("CodexAdapter session lifecycle & initialize", () => {
       const exit = yield* Fiber.join(queued);
       assert.include(
         Exit.isFailure(exit) ? Cause.pretty(exit.cause) : "",
-        "CodexAppServerClosedError",
+        "CodexAppServerRetiredError",
       );
     }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
   );
@@ -3126,10 +3126,11 @@ describe("CodexAdapter session lifecycle & initialize", () => {
     }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
   );
 
-  it.effect.each(["is overloaded", "was retired"] as const)(
+  it.effect.each(["is overloaded", "was retired", "session has closed"] as const)(
     "reports history as unsent when the app-server %s",
     (how) =>
       Effect.gen(function* () {
+        const session = yield* Scope.make();
         const { harness, thread, controller } = yield* openCodexHarness({
           scenario: `refused-history-${how.replaceAll(" ", "-")}`,
           client: {
@@ -3141,12 +3142,13 @@ describe("CodexAdapter session lifecycle & initialize", () => {
                   ? Effect.never
                   : fallback(),
           },
-        });
+        }).pipe(Scope.provide(session));
         if (how === "was retired") {
           yield* thread.resume().pipe(Effect.exit, Effect.forkChild({ startImmediately: true }));
           yield* TestClock.adjust("5 minutes");
           assert.isTrue(Exit.isFailure(yield* harness.awaitStreamExit()));
         }
+        if (how === "session has closed") yield* Scope.close(session, Exit.void);
         let sending = false;
         const failure = yield* harness.session.injectHistory!({
           providerThread: thread.currentProviderThread(),
@@ -3170,6 +3172,76 @@ describe("CodexAdapter session lifecycle & initialize", () => {
         assert.equal(
           controller.requests().some(({ method }) => method === "thread/inject_items"),
           how === "is overloaded",
+        );
+      }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
+  );
+
+  it.effect.each(["closes", "crashes"] as const)(
+    "lets a resume be tried again when the session %s during its config read",
+    (how) =>
+      Effect.gen(function* () {
+        const reading = yield* Deferred.make<void>();
+        const failed = yield* Deferred.make<never, CodexError.CodexAppServerError>();
+        let hold = false;
+        const session = yield* Scope.make();
+        const { harness, thread, controller } = yield* openCodexHarness({
+          scenario: `config-read-${how}`,
+          client: {
+            onRequest: (method, _params, _ctrl, fallback) =>
+              hold && method === "config/read"
+                ? Deferred.succeed(reading, undefined).pipe(Effect.andThen(Deferred.await(failed)))
+                : fallback(),
+          },
+        }).pipe(Scope.provide(session));
+        hold = true;
+        const resuming = yield* harness.session
+          .resumeThread({ providerThread: thread.currentProviderThread() })
+          .pipe(Effect.flip, Effect.forkChild({ startImmediately: true }));
+        yield* Deferred.await(reading);
+        if (how === "closes") yield* Scope.close(session, Exit.void);
+        else {
+          const exited = new CodexError.CodexAppServerProcessExitedError({ code: 17, pid: 52 });
+          yield* controller.crash(exited);
+          yield* Deferred.fail(failed, exited);
+        }
+        const failure = yield* Fiber.join(resuming);
+        assert.isTrue(
+          Predicate.hasProperty(failure, "cause") &&
+            Predicate.isTagged(failure.cause, "CodexAppServerRetiredError"),
+        );
+        assert.isFalse(controller.requests().some(({ method }) => method === "thread/resume"));
+        if (how === "crashes") yield* Scope.close(session, Exit.void);
+      }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
+  );
+
+  it.effect.each(["/compact", "/goal pause"])(
+    "says a waiting %s was not sent when the session closes",
+    (text) =>
+      Effect.gen(function* () {
+        const sent = yield* Deferred.make<void>();
+        const session = yield* Scope.make();
+        const { harness, thread } = yield* openCodexHarness({
+          scenario: `closed-before-${text.replace(/\W+/gu, "")}`,
+          client: {
+            onRequest: (method, _params, _ctrl, fallback) =>
+              method === "thread/resume"
+                ? Deferred.succeed(sent, undefined).pipe(Effect.andThen(Effect.never))
+                : fallback(),
+          },
+        }).pipe(Scope.provide(session));
+        const resuming = yield* harness.session
+          .resumeThread({ providerThread: thread.currentProviderThread() })
+          .pipe(Effect.forkChild({ startImmediately: true }));
+        yield* Deferred.await(sent);
+        yield* Fiber.interrupt(resuming);
+        const waiting = yield* (
+          text === "/compact" ? thread.compact() : thread.startTurn(text)
+        ).pipe(Effect.flip, Effect.forkChild({ startImmediately: true }));
+        yield* TestClock.adjust("1 second");
+        yield* Scope.close(session, Exit.void);
+        assert.equal(
+          makeProviderFailure({ cause: yield* Fiber.join(waiting) }).message,
+          "Your message was not sent. Codex app-server closed before it answered. Send it again.",
         );
       }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
   );
@@ -3315,7 +3387,7 @@ describe("CodexAdapter session lifecycle & initialize", () => {
       const exit = yield* Fiber.join(queued);
       assert.include(
         Exit.isFailure(exit) ? Cause.pretty(exit.cause) : "",
-        "CodexAppServerClosedError",
+        "CodexAppServerRetiredError",
       );
     }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
   );
