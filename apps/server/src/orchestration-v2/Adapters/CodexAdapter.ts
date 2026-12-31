@@ -670,6 +670,8 @@ const CODEX_UNLOAD_INTERRUPT_WAIT = "2 seconds";
 const CODEX_LOST_TURN_SETTLE = "2 seconds";
 const CODEX_UNCONFIRMED_TURN =
   "Codex did not confirm that this turn stopped. Send your message again to check.";
+const CODEX_UNLOADED_BEFORE_START =
+  "Codex unloaded this thread before your message was sent. Send it again.";
 const CODEX_JOINED_STOPPED_TURN =
   "Codex added this message to a turn that was already being stopped. Send it again.";
 // Session setup and turn start requests answer promptly, so this long without one needs a check.
@@ -7646,6 +7648,8 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               );
               return;
             }
+            // Ended while Codex had yet to report it, so it is not the next start's turn.
+            if ((yield* Ref.get(terminalizedNonCompletedNativeTurns)).has(payload.turn.id)) return;
             const pendingRootTurn = (yield* Ref.get(pendingRootTurns)).get(payload.threadId);
             // A turn that starts before the run's turn/start is sent is not the run's turn.
             if (pendingRootTurn !== undefined && pendingRootTurn.startSent !== false) {
@@ -11052,6 +11056,13 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                       withRestartGoalContext(turnInput.message, activeGoal),
                       turnInput.modelSelection.model,
                     );
+            }
+            // T3 could miss the end of a turn on an unloaded thread. The next send loads it again.
+            if (pendingTurn.unloadSent) {
+              return yield* new ProviderAdapter.ProviderAdapterProtocolError({
+                driver: CODEX_PROVIDER,
+                detail: CODEX_UNLOADED_BEFORE_START,
+              });
             }
             pendingTurn.hasPrompt = input.length > 0;
             pendingTurn.startSent = true;
