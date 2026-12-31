@@ -3627,7 +3627,7 @@ describe("CodexAdapter session lifecycle & initialize", () => {
         : controller.crash(new CodexError.CodexAppServerProcessExitedError({ code: 17, pid: 52 }));
       yield* TestClock.adjust("500 millis");
       assert.isDefined(waiting.pollUnsafe());
-      if (what === "steer") assert.isTrue(Exit.isFailure(yield* Fiber.join(waiting)));
+      assert.isTrue(Exit.isFailure(yield* Fiber.join(waiting)));
       if (how === "crashes") yield* Scope.close(session, Exit.void);
     }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
   );
@@ -3686,7 +3686,11 @@ describe("CodexAdapter session lifecycle & initialize", () => {
         : controller.crash(new CodexError.CodexAppServerProcessExitedError({ code: 17, pid: 52 }));
       yield* TestClock.adjust("500 millis");
       assert.isDefined((unloading ?? stopping).pollUnsafe());
-      if (how === "crashes") yield* Scope.close(session, Exit.void);
+      // The retry never started a turn, so there is nothing left to stop.
+      if (how === "crashes") {
+        assert.isTrue(Exit.isSuccess(yield* Fiber.join(stopping)));
+        yield* Scope.close(session, Exit.void);
+      }
     }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
   );
 
@@ -5112,7 +5116,14 @@ describe("CodexAdapter session lifecycle & initialize", () => {
       yield* Deferred.succeed(answer, undefined);
       yield* TestClock.adjust("10 seconds");
       const turn = yield* Fiber.join(starting);
-      assert.equal((yield* turn.awaitTerminal()).status, confirmed ? "interrupted" : "failed");
+      const ended = yield* turn.awaitTerminal();
+      assert.equal(ended.status, confirmed ? "interrupted" : "failed");
+      assert.equal(
+        ended.failure?.message,
+        confirmed
+          ? undefined
+          : "Codex did not confirm that this turn stopped. Check the thread, then try again.",
+      );
       const next = yield* thread
         .startTurn("Again")
         .pipe(Effect.exit, Effect.forkChild({ startImmediately: true }));

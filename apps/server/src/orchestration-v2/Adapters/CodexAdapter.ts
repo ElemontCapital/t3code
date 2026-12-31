@@ -670,8 +670,9 @@ const MCP_APP_CAPTURE_TIMEOUT = "20 seconds";
 const CODEX_UNLOAD_INTERRUPT_WAIT = "2 seconds";
 // Codex announces a turn a moment after it answers its turn/start.
 const CODEX_LOST_TURN_SETTLE = "2 seconds";
+// Codex already has what this turn sent, so do not ask the user to send it again.
 const CODEX_UNCONFIRMED_TURN =
-  "Codex did not confirm that this turn stopped. Send your message again to check.";
+  "Codex did not confirm that this turn stopped. Check the thread, then try again.";
 const CODEX_UNLOADED_BEFORE_START = "T3 unloaded this thread before this turn started. Try again.";
 const CODEX_UNLOADED_BEFORE_COMPACTION =
   "T3 unloaded this thread before Codex compacted it. Compact it again.";
