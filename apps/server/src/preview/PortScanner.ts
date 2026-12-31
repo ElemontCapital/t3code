@@ -366,6 +366,11 @@ const parsePortFromLsofName = (name: string): number | null => {
 const exitedWithError = (result: ProcessRunner.ProcessRunOutput): boolean =>
   result.code !== null && result.code !== 0;
 
+// lsof and ps say that nothing matched with exit 1 and no output.
+const probeFailed = (result: ProcessRunner.ProcessRunOutput): boolean =>
+  exitedWithError(result) &&
+  !(Number(result.code) === 1 && result.stdout.trim() === "" && result.stderr.trim() === "");
+
 const parseTasklistProcessName = (raw: string, pid: number): string | null => {
   for (const line of raw.split(/\r?\n/g)) {
     const match = /^"([^"]*)","(\d+)"/.exec(line.trim());
@@ -752,9 +757,13 @@ export const make = Effect.gen(function* PortDiscoveryMake() {
     const unread = pids.filter((pid) => !cached.has(pid));
     const launcherPid = unread.length === 0 ? undefined : yield* processLauncher.currentPid;
     const readProcListener = Effect.fnUntraced(function* (pid: number) {
-      const environ = yield* fileSystem
-        .readFileString(`/proc/${pid}/environ`)
-        .pipe(Effect.orElseSucceed(() => null));
+      const environ = yield* fileSystem.readFileString(`/proc/${pid}/environ`).pipe(
+        Effect.catch((error) => {
+          // An exited process serves nothing. One that cannot be read could be an agent's.
+          if (error.reason._tag !== "NotFound") failedProbes += 1;
+          return Effect.succeed(null);
+        }),
+      );
       const threadId = environ === null ? null : parseEnvironThread(environ);
       if (environ === null || threadId === null) return [pid, null] as const;
       const isDevTools = yield* fileSystem.readFileString(`/proc/${pid}/cmdline`).pipe(
@@ -795,7 +804,10 @@ export const make = Effect.gen(function* PortDiscoveryMake() {
         });
       const readRows = (pids: ReadonlyArray<number>) =>
         ps(["-E", "-ww", "-o", "pid=,ppid=,pgid=,command=", "-p", pids.join(",")]).pipe(
-          Effect.map((result) => parsePsEnvironmentRows(result.stdout)),
+          Effect.map((result) => {
+            if (probeFailed(result)) failedProbes += 1;
+            return parsePsEnvironmentRows(result.stdout);
+          }),
         );
       const rows = new Map(yield* readRows(unread));
       const unmarked = [...rows].filter(([, row]) => row.threadId === null && !row.isDevTools);
@@ -1093,7 +1105,10 @@ export const make = Effect.gen(function* PortDiscoveryMake() {
       (pids.length >= PROC_FD_WORKER_MIN_PIDS ? yield* walkProcFdsInWorker(pids, inodes) : null) ??
       (yield* walkProcFds(pids, inodes));
     const lsofMissing = yield* Ref.get(lsofMissingRef);
-    return budget <= 0 && owners.size < inodes.size && !lsofMissing ? null : owners;
+    const partial = budget <= 0 && owners.size < inodes.size;
+    // Without lsof to ask instead, the walk stands, with owners missing.
+    if (partial && lsofMissing) failedProbes += 1;
+    return partial && !lsofMissing ? null : owners;
   });
 
   const scanProcListeners = Effect.fn("PortDiscovery.scanProcListeners")(function* (
@@ -1370,12 +1385,15 @@ export const make = Effect.gen(function* PortDiscoveryMake() {
         Effect.flatMap((result) =>
           result.code === SHELL_COMMAND_NOT_FOUND
             ? Ref.set(lsofMissingRef, true).pipe(Effect.as(null))
-            : resolveOwners(lsofProcessIds(result.stdout)).pipe(
-                Effect.map((owners) => ({
-                  listeners: parseLsofOutput(result.stdout, owners),
-                  owners,
-                })),
-              ),
+            : Effect.suspend(() => {
+                if (probeFailed(result)) failedProbes += 1;
+                return resolveOwners(lsofProcessIds(result.stdout)).pipe(
+                  Effect.map((owners) => ({
+                    listeners: parseLsofOutput(result.stdout, owners),
+                    owners,
+                  })),
+                );
+              }),
         ),
         Effect.catchTags({
           ProcessSpawnError: (error) =>

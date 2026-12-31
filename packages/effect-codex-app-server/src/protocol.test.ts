@@ -365,7 +365,7 @@ it.layer(NodeServices.layer)("effect-codex-app-server protocol", (it) => {
 
   it.effect("counts messages read and names the notification it is waiting on", () =>
     Effect.gen(function* () {
-      const { stdio, input } = yield* makeInMemoryStdio();
+      const { stdio, input, output } = yield* makeInMemoryStdio();
       const started = yield* Deferred.make<void>();
       const release = yield* Deferred.make<void>();
       const finished = yield* Deferred.make<void>();
@@ -375,6 +375,7 @@ it.layer(NodeServices.layer)("effect-codex-app-server protocol", (it) => {
           notification.method === "x/slow"
             ? Deferred.succeed(started, undefined).pipe(Effect.andThen(Deferred.await(release)))
             : Deferred.succeed(finished, undefined).pipe(Effect.asVoid),
+        onRequest: () => Effect.succeed({}),
       });
       yield* Queue.offer(
         input,
@@ -387,6 +388,11 @@ it.layer(NodeServices.layer)("effect-codex-app-server protocol", (it) => {
       yield* Deferred.succeed(release, undefined);
       yield* Deferred.await(finished);
       assert.equal((yield* transport.inbound).messages, 2);
+
+      // The reply to a request is written once the notifications before it are handled.
+      yield* Queue.offer(input, encoder.encode('{"id":9,"method":"x/ask","params":{}}\n'));
+      yield* Queue.take(output);
+      assert.deepEqual(yield* transport.inbound, { messages: 3, handling: undefined });
     }),
   );
 

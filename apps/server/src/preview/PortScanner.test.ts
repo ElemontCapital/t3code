@@ -1457,6 +1457,118 @@ effectIt.effect.each([
   },
 );
 
+effectIt.effect.each([
+  { platform: "linux", probe: "lsof", code: 1, stderr: "lsof: cannot read", failed: true },
+  { platform: "linux", probe: "lsof", code: 2, stderr: "", failed: true },
+  { platform: "linux", probe: "lsof", code: 1, stderr: "", failed: false },
+  { platform: "darwin", probe: "ps", code: 1, stderr: "ps: cannot read", failed: true },
+  { platform: "darwin", probe: "ps", code: 1, stderr: "", failed: false },
+] as const)(
+  "takes a $probe exit $code saying '$stderr' for a failed scan: $failed",
+  ({ platform, probe, code, stderr, failed }) => {
+    const layer = layerScanner.pipe(
+      Layer.provide(
+        Layer.mergeAll(
+          layerNoProc,
+          Layer.succeed(ProcessRunner.ProcessRunner, {
+            run: (input) => {
+              const command = isLsofProbe(input) ? "lsof" : "ps";
+              const listeners = processOutput("p4500\ncnode\nn127.0.0.1:4500\n");
+              if (command === probe) {
+                return Effect.succeed({
+                  ...processOutput(""),
+                  code: ChildProcessSpawner.ExitCode(code),
+                  stderr,
+                });
+              }
+              return Effect.succeed(command === "lsof" ? listeners : processOutput(""));
+            },
+          }),
+          Layer.succeed(HostProcess.Platform, platform),
+          Layer.succeed(HostProcess.Environment, {}),
+          FetchHttpClient.layer,
+        ),
+      ),
+    );
+
+    return Effect.gen(function* () {
+      const scanner = yield* PortScanner.PortDiscovery;
+      const threads = new Set([ThreadId.make("thread-agent")]);
+      expect(yield* scanner.hasAgentServerForThreads(threads)).toBe(false);
+      expect(yield* scanner.hasAgentServerForThreads(threads, { whenScanFails: true })).toBe(
+        failed,
+      );
+    }).pipe(Effect.provide(layer));
+  },
+);
+
+effectIt.effect.each([
+  { reason: "PermissionDenied", failed: true },
+  // The process has exited, so it serves nothing.
+  { reason: "NotFound", failed: false },
+] as const)(
+  "takes a listener whose environment fails with $reason for a failed scan: $failed",
+  ({ reason, failed }) => {
+    const missing = FileSystem.makeNoop({});
+    const layer = layerProbeFailure(
+      () => Effect.succeed(processOutput("p4500\ncnode\nn127.0.0.1:4500\n")),
+      undefined,
+      FileSystem.layerNoop({
+        readFileString: (path) =>
+          path === "/proc/4500/environ"
+            ? Effect.fail(
+                PlatformError.systemError({
+                  _tag: reason,
+                  module: "FileSystem",
+                  method: "readFileString",
+                }),
+              )
+            : missing.readFileString(path),
+      }),
+    );
+
+    return Effect.gen(function* () {
+      const scanner = yield* PortScanner.PortDiscovery;
+      const threads = new Set([ThreadId.make("thread-agent")]);
+      expect(yield* scanner.hasAgentServerForThreads(threads, { whenScanFails: true })).toBe(
+        failed,
+      );
+    }).pipe(Effect.provide(layer));
+  },
+);
+
+effectIt.effect(
+  "takes a /proc walk that ran out of budget, without lsof, for a failed scan",
+  () => {
+    const missing = FileSystem.makeNoop({});
+    const fds = Array.from({ length: 50_001 }, (_, fd) => String(fd));
+    const layer = layerProbeFailure(
+      () => lsofNotInstalled,
+      undefined,
+      FileSystem.layerNoop({
+        readFileString: (path) =>
+          path === "/proc/net/tcp" ? Effect.succeed(PROC_NET_TCP) : missing.readFileString(path),
+        readDirectory: (path) =>
+          path === "/proc"
+            ? Effect.succeed(["4242"])
+            : path === "/proc/4242/fd"
+              ? Effect.succeed(fds)
+              : missing.readDirectory(path),
+        readLink: () => Effect.succeed("/dev/null"),
+      }),
+    );
+
+    return Effect.gen(function* () {
+      const scanner = yield* PortScanner.PortDiscovery;
+      const threads = new Set([ThreadId.make("thread-agent")]);
+      const ask = scanner.hasAgentServerForThreads(threads, { whenScanFails: true });
+      // The first scan finds lsof missing; the second knows it and keeps the partial walk.
+      expect(yield* ask).toBe(true);
+      expect(yield* ask).toBe(true);
+    }).pipe(Effect.provide(layer));
+  },
+);
+
 // https://github.com/pingdotgg/t3code/issues/63190
 effectIt.effect("finds an agent's macOS server whose process.title hides its environment", () => {
   const thread = ThreadId.make("thread-agent");
