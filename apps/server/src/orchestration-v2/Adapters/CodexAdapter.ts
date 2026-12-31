@@ -1694,6 +1694,8 @@ interface PendingCodexTurn {
   readonly hasPrompt?: boolean;
   // The second its turn/start was sent in.
   sentSecond?: number;
+  // Nobody waited for its turn/start and it passed the request limit unanswered.
+  overdue?: boolean;
 }
 
 /** A turn no run owns, until Codex reports its end. */
@@ -10514,6 +10516,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               startSent: false,
               announced: false,
               sentSecond: 0,
+              overdue: false,
             };
             yield* Ref.update(pendingRootTurns, (current) => {
               const updated = new Map(current);
@@ -10918,6 +10921,9 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                 continuation !== undefined && Deferred.isDoneUnsafe(continuation.unloaded)
                   ? Fiber.interrupt(request)
                   : endStoppedStart(threadId, pendingTurn, previousTurns, request),
+              Effect.sync(() => {
+                pendingTurn.overdue = true;
+              }),
             );
           },
           (effect, turnInput) =>
@@ -11440,12 +11446,17 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           }),
           // Untraced: the run's event stream calls this once per provider event.
           hasPendingBackgroundWorkForThread: Effect.fnUntraced(function* (providerThread) {
+            const awaitsStoppedAnswer = (threadId: string) => {
+              const stopped = stoppedStarts.get(threadId);
+              return stopped !== undefined && !stopped.lost && !stopped.pendingTurn.overdue;
+            };
             // Unloading queues behind these requests, and then drops what they start.
             const nativeThreadId = providerThread.nativeThreadRef?.nativeId;
             if (
               nativeThreadId != null &&
               // A lost start stays idle, so the unload that clears it can happen.
-              ((stoppedStarts.has(nativeThreadId) && !stoppedStarts.get(nativeThreadId)?.lost) ||
+              // Past the limit it stays idle too: only an unload can free a lost answer.
+              (awaitsStoppedAnswer(nativeThreadId) ||
                 resumingNativeThreads.has(nativeThreadId) ||
                 countsAsWork(nativeThreadId))
             ) {

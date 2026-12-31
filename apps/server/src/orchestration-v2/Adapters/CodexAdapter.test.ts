@@ -3875,6 +3875,26 @@ describe("CodexAdapter session lifecycle & initialize", () => {
     }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
   );
 
+  it.effect("lets a thread be unloaded once its stopped turn/start passes the limit", () =>
+    Effect.gen(function* () {
+      const { stuck, onRequest } = makeStuckStarts();
+      const busyThread = makeBusyThread();
+      const { harness, thread, controller } = yield* openCodexHarness({
+        scenario: "stopped-start-overdue",
+        client: { onTurnStart: busyThread.onTurnStart, onRequest },
+      });
+      // Another thread's work keeps the app-server.
+      yield* busyThread.start(harness);
+      stuck.on = true;
+      yield* stopStuckStart(thread);
+      const pending = () =>
+        harness.session.hasPendingBackgroundWorkForThread!(thread.currentProviderThread());
+      assert.isTrue(yield* pending());
+      yield* passBusyTime(controller, 660);
+      assert.isFalse(yield* pending());
+    }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
+  );
+
   it.effect("stops watching a stopped turn/start once its thread is unloaded", () =>
     Effect.gen(function* () {
       const { stuck, onRequest } = makeStuckStarts();
