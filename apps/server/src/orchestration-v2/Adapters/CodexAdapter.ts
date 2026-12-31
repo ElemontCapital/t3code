@@ -122,6 +122,7 @@ import { terminalOutputPlainText } from "@t3tools/shared/terminalOutput";
 import { oauthCallbackUrl } from "@t3tools/shared/oauthCallback";
 import * as CodexClient from "effect-codex-app-server/client";
 import * as CodexErrors from "effect-codex-app-server/errors";
+import * as CodexProtocol from "effect-codex-app-server/protocol";
 import * as CodexSchema from "effect-codex-app-server/schema";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
@@ -142,6 +143,7 @@ import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 import * as Random from "effect/Random";
 import * as Ref from "effect/Ref";
+import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
@@ -671,7 +673,7 @@ const CODEX_LOST_TURN_SETTLE = "2 seconds";
 const CODEX_UNCONFIRMED_TURN =
   "Codex did not confirm that this turn stopped. Send your message again to check.";
 const CODEX_UNLOADED_BEFORE_START =
-  "Codex unloaded this thread before your message was sent. Send it again.";
+  "T3 unloaded this thread before your message was sent. Send it again.";
 const CODEX_JOINED_STOPPED_TURN =
   "Codex added this message to a turn that was already being stopped. Send it again.";
 // Session setup and turn start requests answer promptly, so this long without one needs a check.
@@ -682,6 +684,7 @@ const CODEX_APP_SERVER_REQUEST_DEADLINE = "2 minutes";
 const CODEX_APP_SERVER_SILENCE_WINDOW = "1 minute";
 const CODEX_APP_SERVER_REQUEST_LIMIT = "10 minutes";
 const CODEX_APP_SERVER_STUCK_HANDLER_WINDOWS = 3;
+const CODEX_APP_SERVER_OVERLOADED_RETRY = "5 seconds";
 // Timers run before input, so a machine back from sleep needs a moment to read what arrived.
 const CODEX_APP_SERVER_READ_GRACE = "5 seconds";
 
@@ -3012,14 +3015,23 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           retired ? Effect.fail(new CodexAppServerRetiredError()) : Effect.void,
         );
         yield* client.awaitTermination.pipe(Effect.catch(retireAppServer), Effect.forkScoped);
-        // An unanswered request's outcome is unknown, so it fails, never retries. Quiet tools keep
-        // an app-server quiet, so probe it: any answer but the overload error counts, but not while a
-        // handler blocks T3's reads. Each overdue request probes alone; a shared probe would cut a later window short.
+        // Quiet tools keep an app-server quiet, so an overdue request probes it. Any message counts as
+        // an answer, except the overload error, and none can be read while a handler blocks T3's
+        // reads. Each request probes alone; a shared probe would cut a later window short.
         const watchAppServer = Effect.gen(function* () {
           const before = yield* client.inbound;
-          const probe = yield* client
-            .request("thread/loaded/list", { limit: 1 })
-            .pipe(Effect.ignore, Effect.forkChild);
+          const probe = yield* client.request("thread/loaded/list", { limit: 1 }).pipe(
+            Effect.retry({
+              while: (error) =>
+                isCodexAppServerRequestError(error) &&
+                error.code === CodexProtocol.CODEX_OVERLOADED_ERROR_CODE,
+              schedule: Schedule.spaced(CODEX_APP_SERVER_OVERLOADED_RETRY),
+              // Until the window ends.
+              times: 11,
+            }),
+            Effect.ignore,
+            Effect.forkChild,
+          );
           yield* Effect.sleep(CODEX_APP_SERVER_SILENCE_WINDOW);
           const read = client.inbound.pipe(
             Effect.map((after) => ({
@@ -3671,6 +3683,14 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
         // is dealt with the thread is not idle and starts no turn. After a lost one, the next
         // start first interrupts anything the thread still runs.
         const stoppedStarts = new Map<string, CodexStoppedStart>();
+        // Counts each thread's unloads, so a message still being prepared can tell one happened.
+        const threadUnloads = new Map<string, number>();
+        const unloadsOf = (threadId: string) => threadUnloads.get(threadId) ?? 0;
+        const unloadsAtStart = new WeakMap<ProviderAdapter.ProviderAdapterTurnInput, number>();
+        const noteUnloads = (turnInput: ProviderAdapter.ProviderAdapterTurnInput) => {
+          const threadId = turnInput.providerThread.nativeThreadRef?.nativeId;
+          if (threadId != null) unloadsAtStart.set(turnInput, unloadsOf(threadId));
+        };
         // By native thread, for a lost turn/start: the seconds it was sent and given up in, which
         // the start of its turn falls between, and the turns found to be it.
         const lostTurns = new Map<
@@ -7530,8 +7550,13 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
             yield* dropPendingTurn(threadId, pendingTurn);
             return;
           }
-          // The prompt joined a lost turn, which is already being stopped.
-          if (turn !== undefined && lostTurns.get(threadId)?.ids.has(turn.id)) {
+          // The prompt joined a lost turn, which is already being stopped, or one T3 had ended.
+          if (
+            turn !== undefined &&
+            (lostTurns.get(threadId)?.ids.has(turn.id) ||
+              ((yield* Ref.get(pendingRootTurns)).get(threadId) === pendingTurn &&
+                (yield* Ref.get(terminalizedNonCompletedNativeTurns)).has(turn.id)))
+          ) {
             yield* dropPendingTurn(threadId, pendingTurn);
             return;
           }
@@ -11003,6 +11028,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
             continuesRestartGoal = false,
           ) {
             const threadId = yield* getNativeThreadId(turnInput.providerThread);
+            const unloads = unloadsAtStart.get(turnInput) ?? unloadsOf(threadId);
             yield* awaitStoppedStart(threadId).pipe((effect) =>
               withRetryDeadline(effect, threadId),
             );
@@ -11023,6 +11049,20 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                 if (retryRemainingMs(continuation.retry, yield* DateTime.now) === 0)
                   return yield* retryExpired();
                 if (Deferred.isDoneUnsafe(continuation.stop)) return yield* retryStopped;
+              }
+              // T3 could miss the end of a turn on an unloaded thread. The next send loads it again.
+              if (unloadsOf(threadId) !== unloads) {
+                return yield* new ProviderAdapter.ProviderAdapterTurnStartError({
+                  driver: CODEX_PROVIDER,
+                  threadId: turnInput.threadId,
+                  providerThreadId: turnInput.providerThread.id,
+                  runId: turnInput.runId,
+                  cause: new ProviderAdapter.ProviderAdapterProtocolError({
+                    driver: CODEX_PROVIDER,
+                    detail: CODEX_UNLOADED_BEFORE_START,
+                  }),
+                  refusedBeforePrompt: true,
+                });
               }
               const orphan = orphanTurns.get(threadId);
               if (orphan !== undefined) {
@@ -11057,13 +11097,6 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                       turnInput.modelSelection.model,
                     );
             }
-            // T3 could miss the end of a turn on an unloaded thread. The next send loads it again.
-            if (pendingTurn.unloadSent) {
-              return yield* new ProviderAdapter.ProviderAdapterProtocolError({
-                driver: CODEX_PROVIDER,
-                detail: CODEX_UNLOADED_BEFORE_START,
-              });
-            }
             pendingTurn.hasPrompt = input.length > 0;
             pendingTurn.startSent = true;
             pendingTurn.sentSecond = Math.floor(DateTime.toEpochMillis(yield* DateTime.now) / 1000);
@@ -11093,6 +11126,13 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               }
               // A turn/started notification may have registered and completed this turn already.
               if ((yield* Ref.get(pendingRootTurns)).get(threadId) !== pendingTurn) return;
+              // T3 can end a turn before Codex does, and Codex then still adds a prompt to it.
+              if ((yield* Ref.get(terminalizedNonCompletedNativeTurns)).has(started.turn.id)) {
+                return yield* new ProviderAdapter.ProviderAdapterProtocolError({
+                  driver: CODEX_PROVIDER,
+                  detail: CODEX_JOINED_STOPPED_TURN,
+                });
+              }
               yield* registerRootTurn({
                 ...pendingTurn,
                 nativeTurnId: started.turn.id,
@@ -11406,6 +11446,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
             command: OrchestrationV2GoalCommand,
           ) {
             yield* rejectIfRetired;
+            noteUnloads(turnInput);
             if (command.type === "set") yield* validateCodexGoalObjective(command.objective);
             const threadId = yield* getNativeThreadId(turnInput.providerThread);
             yield* awaitThreadQueue(threadId);
@@ -12047,6 +12088,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
             const nativeThreadId = turnInput.providerThread.nativeThreadRef?.nativeId;
             return Effect.gen(function* () {
               yield* rejectIfRetired;
+              noteUnloads(turnInput);
               if (nativeThreadId != null) yield* awaitThreadQueue(nativeThreadId);
               const continuesRestartGoal =
                 nativeThreadId != null && (yield* continuesRestartLoad(turnInput, nativeThreadId));
@@ -12277,6 +12319,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           unloadThread: Effect.fn("CodexAdapter.unloadThread")(
             function* (unloadInput) {
               const nativeThreadId = yield* getNativeThreadId(unloadInput.providerThread);
+              threadUnloads.set(nativeThreadId, unloadsOf(nativeThreadId) + 1);
               for (const pending of [
                 stoppedStarts.get(nativeThreadId)?.pendingTurn,
                 (yield* Ref.get(pendingRootTurns)).get(nativeThreadId),
