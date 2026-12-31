@@ -11150,6 +11150,10 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                 previousTurn !== undefined &&
                 previousTurn.input.attemptId !== turnInput.attemptId
               ) {
+                // This start can have waited for the very turn T3 then ended.
+                if ((yield* Ref.get(terminalizedNonCompletedNativeTurns)).has(started.turn.id)) {
+                  return yield* new CodexTurnNotStartedError({ reason: CODEX_JOINED_STOPPED_TURN });
+                }
                 return yield* new ProviderAdapter.ProviderAdapterProtocolError({
                   driver: CODEX_PROVIDER,
                   detail:

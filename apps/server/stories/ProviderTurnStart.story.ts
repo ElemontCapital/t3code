@@ -496,43 +496,49 @@ describe("Regressions: Provider turn startup", () => {
     },
   );
 
-  it.effect("resumes the native conversation again after its session was retired first", () => {
-    const thread = Thread.ref("native-retired");
-    const open = [
-      Story.call(Provider.openSession, { threadId: thread }),
-      Story.succeed(Provider.openSession),
-    ];
-    return scripted(
-      Story.when(Thread.create(thread)),
-      Story.when(Thread.send(thread, "Establish conversation")),
-      open,
-      Story.turnStarts(thread, "Establish conversation"),
-      Story.emit(Provider.turnCompleted(thread)),
-      Story.emit(Provider.streamEnded(thread)),
+  it.effect.each([
+    { _tag: "CodexAppServerRetiredError", message: "Retired." },
+    { _tag: "CodexAppServerRequestError", code: -32001, message: "Server overloaded." },
+  ])(
+    "resumes the native conversation again when Codex never handled the resume: $_tag",
+    (cause) => {
+      const thread = Thread.ref("native-retired");
+      const open = [
+        Story.call(Provider.openSession, { threadId: thread }),
+        Story.succeed(Provider.openSession),
+      ];
+      return scripted(
+        Story.when(Thread.create(thread)),
+        Story.when(Thread.send(thread, "Establish conversation")),
+        open,
+        Story.turnStarts(thread, "Establish conversation"),
+        Story.emit(Provider.turnCompleted(thread)),
+        Story.emit(Provider.streamEnded(thread)),
 
-      Story.when(Thread.send(thread, "Continue here")),
-      open,
-      Story.call(Provider.resumeThread, { threadId: thread }),
-      Story.fail(
-        Provider.resumeThread,
-        ({ driver, providerThreadId }) =>
-          new ProviderAdapter.ProviderAdapterResumeThreadError({
-            driver,
-            providerThreadId,
-            providerSessionId: ProviderSessionId.make("retired"),
-            cause: { _tag: "CodexAppServerRetiredError", message: "Retired." },
-          }),
-      ),
-      Story.advance(retryDelays[0]!),
-      Story.call(Provider.resumeThread, {
-        threadId: thread,
-        nativeThreadId: `native:codex:${thread}`,
-      }),
-      Story.succeed(Provider.resumeThread),
-      Story.turnStarts(thread, "Continue here"),
-      Story.projection(thread, ({ contextHandoffs }) => assert.isEmpty(contextHandoffs)),
-    );
-  });
+        Story.when(Thread.send(thread, "Continue here")),
+        open,
+        Story.call(Provider.resumeThread, { threadId: thread }),
+        Story.fail(
+          Provider.resumeThread,
+          ({ driver, providerThreadId }) =>
+            new ProviderAdapter.ProviderAdapterResumeThreadError({
+              driver,
+              providerThreadId,
+              providerSessionId: ProviderSessionId.make("retired"),
+              cause,
+            }),
+        ),
+        Story.advance(retryDelays[0]!),
+        Story.call(Provider.resumeThread, {
+          threadId: thread,
+          nativeThreadId: `native:codex:${thread}`,
+        }),
+        Story.succeed(Provider.resumeThread),
+        Story.turnStarts(thread, "Continue here"),
+        Story.projection(thread, ({ contextHandoffs }) => assert.isEmpty(contextHandoffs)),
+      );
+    },
+  );
 
   it.effect("[PR #15784] drops stale startup work after stop", () => {
     const thread = Thread.ref("stale-start-stop");

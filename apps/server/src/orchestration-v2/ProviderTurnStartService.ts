@@ -343,10 +343,14 @@ const outcomeUnknown = (error: unknown): boolean =>
   OUTCOME_UNKNOWN_TAGS.some((tag) => Predicate.isTagged(error, tag)) ||
   (Predicate.hasProperty(error, "cause") && outcomeUnknown(error.cause));
 
-// The session ended before the request was sent. The next one resumes the same native thread.
-const sessionRetired = (error: unknown): boolean =>
+// Codex never handled the resume: its session had ended, or its transport refused the request
+// (-32001). The native thread is fine, so another attempt can resume it.
+const resumeNeverRan = (error: unknown): boolean =>
   Predicate.isTagged(error, "CodexAppServerRetiredError") ||
-  (Predicate.hasProperty(error, "cause") && sessionRetired(error.cause));
+  (Predicate.isTagged(error, "CodexAppServerRequestError") &&
+    Predicate.hasProperty(error, "code") &&
+    error.code === -32001) ||
+  (Predicate.hasProperty(error, "cause") && resumeNeverRan(error.cause));
 
 // An ACP agent that restarted under a loaded thread reloads its session when the turn starts, before
 // any prompt. A failed reload is a failed resume that surfaced after the run began.
@@ -2957,13 +2961,13 @@ export const layer: Layer.Layer<
         resumedRetryHandoff = undefined;
         if (!(yield* isCurrentAttemptInStatus("starting"))) return undefined;
         // Another client is still writing to the native thread, the provider may have resumed it
-        // without answering, its session ended first, or it is an import with nothing to carry
+        // without answering, or never saw the request, or it is an import with nothing to carry
         // over. A fresh session would split the conversation.
         if (
           resumed._tag === "Failure" &&
           (resumed.failure._tag === "ProviderAdapterThreadInUseError" ||
             requireExistingSession ||
-            sessionRetired(resumed.failure) ||
+            resumeNeverRan(resumed.failure) ||
             outcomeUnknown(resumed.failure))
         ) {
           return yield* loadFromProvider(Effect.fail(resumed.failure));

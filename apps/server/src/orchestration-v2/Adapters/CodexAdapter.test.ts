@@ -1910,6 +1910,40 @@ describe("CodexAdapter session lifecycle & initialize", () => {
     }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
   );
 
+  it.effect("tells the user when Codex adds the next message to that turn", () =>
+    Effect.gen(function* () {
+      let starts = 0;
+      const { thread } = yield* stopTurnThatNeverEnds(
+        "orphan-acknowledged-joined",
+        () => Effect.succeed({}),
+        undefined,
+        (method, _params, _ctrl, fallback) =>
+          method === "turn/start" && (starts += 1) === 2
+            ? Effect.succeed({
+                turn: {
+                  id: "slow-turn",
+                  items: [],
+                  itemsView: "notLoaded",
+                  status: "inProgress",
+                  error: null,
+                  startedAt: null,
+                  completedAt: null,
+                  durationMs: null,
+                },
+              })
+            : fallback(),
+      );
+      const next = yield* thread
+        .startTurn("Again")
+        .pipe(Effect.flip, Effect.forkChild({ startImmediately: true }));
+      yield* TestClock.adjust("150 seconds");
+      assert.equal(
+        makeProviderFailure({ cause: yield* Fiber.join(next) }).message,
+        "Codex added this message to a turn that was already being stopped. Send it again.",
+      );
+    }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
+  );
+
   it.effect("waits out a second orphan turn before compacting", () =>
     Effect.gen(function* () {
       const { thread, controller, nativeThreadId } = yield* stopTurnThatNeverEnds(
@@ -6365,6 +6399,85 @@ describe("CodexAdapter session lifecycle & initialize", () => {
         // Reported in time it ends as the stopped run's; later it belongs to no run.
         assert.equal(lost?.providerTurn.status, late ? undefined : "interrupted");
       }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
+  );
+
+  it.effect("tells the user when Codex does not pause a stopped run's goal", () =>
+    Effect.gen(function* () {
+      const { harness, thread, controller } = yield* openCodexHarness({
+        scenario: "goal-pause-refused",
+        client: {
+          onRequest: (method, params, _ctrl, fallback) => {
+            const { threadId } = params as { readonly threadId: string };
+            if (method === "thread/goal/get") {
+              return Effect.succeed({ goal: codexGoal(threadId, "active") });
+            }
+            return method === "thread/goal/set"
+              ? Effect.fail(codexRpcError(method, -32603, "Internal error"))
+              : fallback();
+          },
+        },
+      });
+      const restartRunId = RunId.make("run-restart-continuation");
+      yield* thread.resume({ restartContinuationRunId: restartRunId });
+      yield* harness.session.endRestartLoad!({
+        providerThread: thread.currentProviderThread(),
+        runId: restartRunId,
+      });
+      const failure = yield* thread.startTurn("Again").pipe(Effect.flip);
+      assert.equal(
+        makeProviderFailure({ cause: failure }).message,
+        "Codex did not pause the stopped goal; the new turn was not started.",
+      );
+      assert.isFalse(controller.requests().some(({ method }) => method === "turn/start"));
+    }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
+  );
+
+  it.effect("tells the user when Codex does not confirm that a lost turn ended", () =>
+    Effect.gen(function* () {
+      const failed = yield* Deferred.make<void>();
+      let turnStarts = 0;
+      const { thread } = yield* openCodexHarness({
+        scenario: "lost-turn-unconfirmed",
+        client: {
+          onRequest: (method, _params, _ctrl, fallback) => {
+            if (method === "thread/read") {
+              return Effect.fail(codexRpcError(method, -32603, "read failed"));
+            }
+            if (method === "turn/interrupt") {
+              return Effect.fail(codexRpcError(method, -32603, "interrupt failed"));
+            }
+            return method === "turn/start" && (turnStarts += 1) === 1
+              ? Deferred.await(failed).pipe(
+                  Effect.andThen(
+                    Effect.fail(
+                      new CodexError.CodexAppServerProtocolParseError({
+                        operation: "decode-response-payload",
+                        method,
+                      }),
+                    ),
+                  ),
+                )
+              : fallback();
+          },
+        },
+      });
+      const starting = yield* thread
+        .startTurn("Run a command.")
+        .pipe(Effect.forkChild({ startImmediately: true }));
+      yield* TestClock.adjust("1 second");
+      yield* Fiber.interrupt(starting);
+      yield* Deferred.succeed(failed, undefined);
+      yield* TestClock.adjust("1 second");
+      const next = yield* thread
+        .startTurn("Again")
+        .pipe(Effect.flip, Effect.forkChild({ startImmediately: true }));
+      yield* TestClock.adjust("5 seconds");
+      assert.equal(
+        makeProviderFailure({ cause: yield* Fiber.join(next) }).message,
+        "Codex did not confirm that the stopped turn ended; the new turn was not started.",
+      );
+      assert.equal(turnStarts, 1);
+    }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
   );
 
   // Codex answers a turn/start with the running turn's id when it adds the prompt to that turn.
