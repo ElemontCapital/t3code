@@ -10937,7 +10937,8 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                 ),
               ),
             );
-            stoppedStarts.delete(threadId);
+            // The turn can have been reported and lost again meanwhile, which needs its own check.
+            if (stoppedStarts.get(threadId) === stopped) stoppedStarts.delete(threadId);
             yield* dropPendingTurn(threadId, stopped.pendingTurn);
           }
         });
@@ -11029,16 +11030,16 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               const goal = continuesRestartGoal ? goalsByNativeThread.get(threadId) : undefined;
               const activeGoal = goal?.status === "active" ? goal : undefined;
               if (activeGoal?.objective === restartObjective) {
-                if (!offered && turnInput.onPromptOffer !== undefined) {
-                  offered = true;
-                  yield* turnInput.onPromptOffer;
-                  continue;
-                }
                 // Meanwhile a turn can be lost, or a request Codex queues the start behind given up on.
                 if (abandonedRequests.has(threadId) || stoppedStarts.get(threadId)?.lost) {
                   yield* awaitStoppedStart(threadId).pipe((effect) =>
                     withRetryDeadline(effect, threadId),
                   );
+                  continue;
+                }
+                if (!offered && turnInput.onPromptOffer !== undefined) {
+                  offered = true;
+                  yield* turnInput.onPromptOffer;
                   continue;
                 }
                 break;

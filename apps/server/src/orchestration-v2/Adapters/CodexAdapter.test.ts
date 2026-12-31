@@ -4142,7 +4142,9 @@ describe("CodexAdapter session lifecycle & initialize", () => {
     "the old turn is reported after the next start",
     "the next start joins the old turn",
     "the next start joins a stopped turn never announced",
+    "the old turn is reported and refused again while the next start checks",
     "the next start already waits",
+    "the next start already waits and is refused too",
     "a compaction already waits",
     "the old turn had completed",
   ] as const)("guards after a refused interrupt when %s", (how) =>
@@ -4152,8 +4154,14 @@ describe("CodexAdapter session lifecycle & initialize", () => {
       const nextAnswer = yield* Deferred.make<void>();
       const interrupts: Array<string> = [];
       let turnStarts = 0;
-      const waits = how === "the next start already waits" || how === "a compaction already waits";
+      let offers = 0;
+      const reported =
+        how === "the old turn is reported and refused again while the next start checks";
+      const refused = how === "the next start already waits and is refused too";
+      const waits =
+        refused || how === "the next start already waits" || how === "a compaction already waits";
       const joins =
+        reported ||
         how === "the next start joins the old turn" ||
         how === "the next start joins a stopped turn never announced";
       const started = (id: string) => ({
@@ -4188,7 +4196,7 @@ describe("CodexAdapter session lifecycle & initialize", () => {
             if (method === "thread/read") return Effect.succeed(activeThreadRead);
             if (method === "turn/interrupt") {
               interrupts.push(turnId!);
-              if (interrupts.length > 1) return Effect.succeed({});
+              if (interrupts.length > (reported || refused ? 2 : 1)) return Effect.succeed({});
               return Deferred.await(refusal).pipe(
                 Effect.andThen(
                   Effect.fail(codexRpcError(method, -32600, "thread is shutting down")),
@@ -4203,15 +4211,17 @@ describe("CodexAdapter session lifecycle & initialize", () => {
         .startTurn("Run a command.")
         .pipe(Effect.exit, Effect.forkChild({ startImmediately: true }));
       yield* TestClock.adjust("5 seconds");
-      if (waits || how === "the next start joins a stopped turn never announced") {
+      if (waits || reported || how === "the next start joins a stopped turn never announced") {
         yield* Fiber.interrupt(starting);
       }
       const unload = yield* harness.session.unloadThread!({
         providerThread: thread.currentProviderThread(),
       }).pipe(Effect.exit, Effect.forkChild({ startImmediately: true }));
-      if (waits) {
+      if (waits || reported) {
         yield* TestClock.adjust("10 seconds");
         yield* Fiber.interrupt(unload);
+      }
+      if (waits) {
         yield* controller.emitTurnStarted({ threadId: nativeThreadId(), turnId: "old-turn" });
         yield* TestClock.adjust("1 second");
       }
@@ -4220,7 +4230,13 @@ describe("CodexAdapter session lifecycle & initialize", () => {
       if (waits) {
         const sent = controller.requests().length;
         yield* (
-          how === "a compaction already waits" ? thread.compact() : thread.startTurn("Again")
+          how === "a compaction already waits"
+            ? thread.compact()
+            : thread.startTurn("Again", {
+                onPromptOffer: Effect.sync(() => {
+                  offers += 1;
+                }),
+              })
         ).pipe(Effect.exit, Effect.forkChild({ startImmediately: true }));
         yield* TestClock.adjust("1 second");
         yield* Deferred.succeed(refusal, undefined);
@@ -4234,9 +4250,13 @@ describe("CodexAdapter session lifecycle & initialize", () => {
           [
             "thread/read",
             "turn/interrupt",
-            how === "a compaction already waits" ? "thread/compact/start" : "turn/start",
+            ...(refused
+              ? []
+              : [how === "a compaction already waits" ? "thread/compact/start" : "turn/start"]),
           ],
         );
+        // A prompt is offered only once nothing can hold its start back.
+        assert.equal(offers, how === "the next start already waits" ? 1 : 0);
         return;
       }
       if (how === "the old turn had completed") {
@@ -4253,8 +4273,22 @@ describe("CodexAdapter session lifecycle & initialize", () => {
       const next = yield* thread
         .startTurn("Again")
         .pipe(Effect.exit, Effect.forkChild({ startImmediately: true }));
+      if (reported) {
+        yield* TestClock.adjust("1 second");
+        yield* controller.emitTurnStarted({ threadId: nativeThreadId(), turnId: "old-turn" });
+      }
       yield* TestClock.adjust("10 seconds");
       assert.equal(turnStarts, 2);
+      if (reported) {
+        assert.deepEqual(
+          controller
+            .requests()
+            .slice(before)
+            .map(({ method }) => method)
+            .filter((method) => method !== "config/read"),
+          ["turn/interrupt", "thread/read", "turn/interrupt", "turn/start"],
+        );
+      }
       if (how === "the old turn had completed") {
         assert.notInclude(
           controller
