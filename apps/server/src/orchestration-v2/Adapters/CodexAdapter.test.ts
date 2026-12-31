@@ -1101,12 +1101,13 @@ describe("CodexAdapter session lifecycle & initialize", () => {
     { state: "streaming", handling: undefined, minutes: 10 },
     { state: "busy in notification handlers", handling: "item/completed", minutes: 10 },
     { state: "stuck in one notification handler", handling: "item/completed", minutes: 4 },
+    { state: "only refusing as overloaded", handling: undefined, minutes: 2 },
   ])(
     "retires an app-server $state without answering a turn/start after $minutes minutes",
     ({ state, handling, minutes }) =>
       Effect.gen(function* () {
         const sent = yield* Deferred.make<void>();
-        const stuck = minutes === 4;
+        const stuck = minutes < 10;
         const { harness, thread, controller } = yield* openCodexHarness({
           scenario: `turn-start-limit-${state.replaceAll(" ", "-")}`,
           client: {
@@ -1114,7 +1115,9 @@ describe("CodexAdapter session lifecycle & initialize", () => {
             onRequest: (method, _params, _ctrl, fallback) =>
               // A handler that never returns also keeps the client from reading probe answers.
               stuck && method === "thread/loaded/list"
-                ? Effect.never
+                ? minutes === 2
+                  ? Effect.fail(codexRpcError(method, -32001, "Server overloaded; retry later."))
+                  : Effect.never
                 : method === "turn/start"
                   ? Deferred.succeed(sent, undefined).pipe(Effect.andThen(Effect.never))
                   : fallback(),

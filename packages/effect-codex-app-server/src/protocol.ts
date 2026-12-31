@@ -41,9 +41,15 @@ export interface CodexAppServerIncomingRequest {
   readonly params?: unknown;
 }
 
+/**
+ * "Server overloaded; retry later." Codex's transport answers this when its queue is full, also
+ * while the rest of the app-server is stuck.
+ */
+export const CODEX_OVERLOADED_ERROR_CODE = -32001;
+
 /** What the reader has taken from the app-server, to tell a busy connection from a hung one. */
 export interface CodexAppServerInbound {
-  /** JSON-RPC messages read so far. */
+  /** JSON-RPC messages read so far, without the overload refusals the transport sends by itself. */
   readonly messages: number;
   /** The notification whose handler the reader is waiting on, which stops it reading more. */
   readonly handling: string | undefined;
@@ -496,7 +502,7 @@ export const makeCodexAppServerPatchedProtocol = Effect.fn("makeCodexAppServerPa
       }
       if (isIncomingResponse(value)) {
         consecutiveStrayLines = 0;
-        incomingMessages += 1;
+        if (value.error?.code !== CODEX_OVERLOADED_ERROR_CODE) incomingMessages += 1;
         return yield* handleResponse(value);
       }
       return yield* skipStrayLine(

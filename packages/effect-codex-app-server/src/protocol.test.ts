@@ -1,5 +1,6 @@
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Logger from "effect/Logger";
 import * as PlatformError from "effect/PlatformError";
@@ -428,6 +429,17 @@ it.layer(NodeServices.layer)("effect-codex-app-server protocol", (it) => {
       yield* Deferred.await(notificationReceived);
       assert.deepEqual(yield* Fiber.join(pendingRequest), { threadId: "thread-1" });
       // A response counts too: it is what shows that a quiet app-server still answers.
+      assert.equal((yield* transport.inbound).messages, 3);
+
+      const refused = yield* transport
+        .request("thread/loaded/list")
+        .pipe(Effect.exit, Effect.forkScoped);
+      yield* Queue.take(output);
+      yield* Queue.offer(
+        input,
+        encodeJsonl({ id: 2, error: { code: -32001, message: "Server overloaded; retry later." } }),
+      );
+      assert.isTrue(Exit.isFailure(yield* Fiber.join(refused)));
       assert.equal((yield* transport.inbound).messages, 3);
 
       yield* Deferred.succeed(approvalDecision, { decision: "accept" });

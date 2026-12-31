@@ -1,5 +1,6 @@
 import * as CodexClient from "effect-codex-app-server/client";
 import * as CodexError from "effect-codex-app-server/errors";
+import * as CodexProtocol from "effect-codex-app-server/protocol";
 import * as Cause from "effect/Cause";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -14,6 +15,7 @@ import * as CodexAdapterSupport from "./CodexAdapterSupport.ts";
 
 const decodeCodexTurnStartParams = Schema.decodeUnknownEffect(CodexClient.V2TurnStartParams);
 const isCodexAppServerError = Schema.is(CodexError.CodexAppServerError);
+const isCodexAppServerRequestError = Schema.is(CodexError.CodexAppServerRequestError);
 
 export interface RecordedCodexRequest {
   readonly method: string;
@@ -602,7 +604,14 @@ export const makeFakeCodexClient = Effect.fn("CodexFakeClient.make")(function* (
       return answer.pipe(
         Effect.onExit((exit) =>
           Effect.sync(() => {
-            if (!(Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause))) {
+            const failure = Exit.isFailure(exit) ? Cause.squash(exit.cause) : undefined;
+            if (
+              !(Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)) &&
+              !(
+                isCodexAppServerRequestError(failure) &&
+                failure.code === CodexProtocol.CODEX_OVERLOADED_ERROR_CODE
+              )
+            ) {
               inboundMessages += 1;
             }
           }),

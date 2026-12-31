@@ -3013,8 +3013,8 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
         );
         yield* client.awaitTermination.pipe(Effect.catch(retireAppServer), Effect.forkScoped);
         // An unanswered request's outcome is unknown, so it fails, never retries. Quiet tools keep
-        // an app-server quiet, so probe it: any answer counts, but not while a handler blocks T3's
-        // reads. Each overdue request probes alone; a shared probe would cut a later window short.
+        // an app-server quiet, so probe it: any answer but the overload error counts, but not while a
+        // handler blocks T3's reads. Each overdue request probes alone; a shared probe would cut a later window short.
         const watchAppServer = Effect.gen(function* () {
           const before = yield* client.inbound;
           const probe = yield* client
