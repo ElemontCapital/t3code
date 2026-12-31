@@ -105,3 +105,34 @@ it.effect.each([
     assert.deepEqual([...unreadable], unread);
   }),
 );
+
+it.effect("closes the process handle when the exit code cannot be read", () =>
+  Effect.gen(function* () {
+    const closed: Array<unknown> = [];
+    const binding = {
+      DataType: {},
+      load: ({
+        funcName,
+        paramsValue,
+      }: {
+        readonly funcName: string;
+        readonly paramsValue: ReadonlyArray<unknown>;
+      }) => {
+        if (funcName === "OpenProcess") return 7n;
+        if (funcName === "GetExitCodeProcess") throw new Error("ffi failed");
+        if (funcName === "CloseHandle") closed.push(paramsValue[0]);
+        return 1;
+      },
+    } as unknown as typeof import("ffi-rs");
+    const read = yield* Effect.sync(() =>
+      WindowsProcessEnvironment.readNativeWindowsProcessEnvironments(
+        binding,
+        [4242],
+        "T3CODE_AGENT_THREAD_ID",
+        new Set(),
+      ),
+    );
+    assert.isNull(read);
+    assert.deepEqual(closed, [7n]);
+  }),
+);

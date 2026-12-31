@@ -4071,6 +4071,70 @@ describe("CodexAdapter session lifecycle & initialize", () => {
     }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
   );
 
+  it.effect.each([
+    { codex: "refuses it", message: "thread is shutting down", confirmed: false },
+    { codex: "says no turn runs", message: "no active turn to interrupt", confirmed: true },
+  ])("checks an unloaded turn again when Codex $codex", ({ message, confirmed }) =>
+    Effect.gen(function* () {
+      const answer = yield* Deferred.make<void>();
+      const interrupts: Array<string> = [];
+      let turnStarts = 0;
+      const { harness, thread } = yield* openCodexHarness({
+        scenario: `unconfirmed-unload-${confirmed}`,
+        client: {
+          onRequest: (method, params, _ctrl, fallback) => {
+            const { turnId } = params as { readonly turnId?: string };
+            if (method === "turn/start" && (turnStarts += 1) === 1) {
+              return Deferred.await(answer).pipe(
+                Effect.as({
+                  turn: {
+                    id: "unconfirmed-turn",
+                    items: [],
+                    itemsView: "notLoaded",
+                    status: "inProgress",
+                    error: null,
+                    startedAt: null,
+                    completedAt: null,
+                    durationMs: null,
+                  },
+                }),
+              );
+            }
+            if (method === "thread/unsubscribe") {
+              return Deferred.await(answer).pipe(Effect.andThen(fallback()));
+            }
+            if (method === "thread/read") return Effect.succeed(activeThreadRead);
+            if (method === "turn/interrupt") {
+              interrupts.push(turnId!);
+              return Effect.fail(codexRpcError(method, -32600, message));
+            }
+            return fallback();
+          },
+        },
+      });
+      const starting = yield* thread
+        .startTurn("Run a command.")
+        .pipe(Effect.forkChild({ startImmediately: true }));
+      yield* TestClock.adjust("1 second");
+      yield* harness.session.unloadThread!({ providerThread: thread.currentProviderThread() }).pipe(
+        Effect.exit,
+        Effect.forkChild({ startImmediately: true }),
+      );
+      yield* Deferred.succeed(answer, undefined);
+      yield* TestClock.adjust("10 seconds");
+      const turn = yield* Fiber.join(starting);
+      assert.equal((yield* turn.awaitTerminal()).status, confirmed ? "interrupted" : "failed");
+      const next = yield* thread
+        .startTurn("Again")
+        .pipe(Effect.exit, Effect.forkChild({ startImmediately: true }));
+      yield* TestClock.adjust("10 seconds");
+      // Codex refuses again, so an unconfirmed turn still keeps the next start back.
+      assert.equal(Exit.isSuccess(yield* Fiber.join(next)), confirmed);
+      assert.equal(turnStarts, confirmed ? 2 : 1);
+      assert.deepEqual(interrupts, confirmed ? [""] : ["", ""]);
+    }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
+  );
+
   it.effect("stops watching a stopped turn/start once its thread is unloaded", () =>
     Effect.gen(function* () {
       const { stuck, onRequest } = makeStuckStarts();
@@ -4795,38 +4859,43 @@ describe("CodexAdapter session lifecycle & initialize", () => {
     }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
   );
 
-  it.effect.each(["its subagents were stopped", "the thread was read"] as const)(
-    "rolls back behind a request given up on while %s",
-    (during) =>
-      Effect.gen(function* () {
-        const stopping = during === "its subagents were stopped";
-        const step = yield* Deferred.make<void>();
-        const answer = yield* Deferred.make<void>();
-        let holdStep = false;
-        let holdResume = false;
-        const { harness, thread, controller, nativeThreadId } = yield* openCodexHarness({
-          scenario: `queue-taken-during-rollback-${stopping ? "stop" : "read"}`,
-          client: {
-            onTurnStart: ({ threadId, turnId, controller }) =>
-              Effect.gen(function* () {
-                if (stopping) {
-                  yield* controller.emitSubagentStarted({
-                    parentThreadId: threadId,
-                    parentTurnId: turnId,
-                    childThreadId: "child-of-rollback",
-                    childTurnId: "child-turn-running",
-                  });
-                }
-                yield* controller.completeTurn({ threadId, turnId, status: "completed" });
-              }),
-            onRequest: (method, _params, _ctrl, fallback) => {
-              if (method === "thread/resume" && holdResume) {
-                return Deferred.await(answer).pipe(Effect.andThen(fallback()));
+  it.effect.each([
+    "its subagents were stopped",
+    "the thread was read",
+    "its history was paged",
+  ] as const)("rolls back behind a request given up on while %s", (during) =>
+    Effect.gen(function* () {
+      const stopping = during === "its subagents were stopped";
+      const heldMethod = {
+        "its subagents were stopped": "turn/interrupt",
+        "the thread was read": "thread/read",
+        "its history was paged": "thread/turns/list",
+      }[during];
+      const step = yield* Deferred.make<void>();
+      const answer = yield* Deferred.make<void>();
+      let holdStep = false;
+      let holdResume = false;
+      const { harness, thread, controller, nativeThreadId } = yield* openCodexHarness({
+        scenario: `queue-taken-during-rollback-${heldMethod.replaceAll("/", "-")}`,
+        client: {
+          onTurnStart: ({ threadId, turnId, controller }) =>
+            Effect.gen(function* () {
+              if (stopping) {
+                yield* controller.emitSubagentStarted({
+                  parentThreadId: threadId,
+                  parentTurnId: turnId,
+                  childThreadId: "child-of-rollback",
+                  childTurnId: "child-turn-running",
+                });
               }
-              if (method === (stopping ? "turn/interrupt" : "thread/read") && holdStep) {
-                return Deferred.await(step).pipe(Effect.andThen(fallback()));
-              }
-              return method === "thread/turns/list"
+              yield* controller.completeTurn({ threadId, turnId, status: "completed" });
+            }),
+          onRequest: (method, _params, _ctrl, fallback) => {
+            if (method === "thread/resume" && holdResume) {
+              return Deferred.await(answer).pipe(Effect.andThen(fallback()));
+            }
+            const reply =
+              method === "thread/turns/list"
                 ? Effect.succeed({
                     data: [
                       { id: "fake-codex-turn-1", items: [], status: "completed", error: null },
@@ -4834,49 +4903,52 @@ describe("CodexAdapter session lifecycle & initialize", () => {
                     nextCursor: null,
                   })
                 : fallback();
-            },
+            return method === heldMethod && holdStep
+              ? Deferred.await(step).pipe(Effect.andThen(reply))
+              : reply;
           },
-        });
-        yield* thread.turn("Spawn.");
-        const rootTurn = makeSourceTurn({
-          id: "provider-turn-root",
-          ordinal: 1,
-          nativeId: "fake-codex-turn-1",
-          providerThreadId: thread.currentProviderThread().id,
-          now: yield* DateTime.now,
-        });
-        const next = stopping ? "thread/read" : "thread/revert";
-        const before = controller.requests().length;
-        const sentNext = () =>
-          controller
-            .requests()
-            .slice(before)
-            .some(
-              ({ method, params }) =>
-                method === next &&
-                (params as { readonly threadId?: string }).threadId === nativeThreadId(),
-            );
-        holdStep = true;
-        yield* thread
-          .rollback(
-            { type: "thread_start", checkpointId: CheckpointId.make("cp-1"), appRunOrdinal: 0 },
-            [rootTurn],
-          )
-          .pipe(Effect.exit, Effect.forkChild({ startImmediately: true }));
-        yield* TestClock.adjust("1 second");
-        holdResume = true;
-        const resuming = yield* harness.session
-          .resumeThread({ providerThread: thread.currentProviderThread() })
-          .pipe(Effect.forkChild({ startImmediately: true }));
-        yield* TestClock.adjust("1 second");
-        yield* Fiber.interrupt(resuming);
-        yield* Deferred.succeed(step, undefined);
-        yield* TestClock.adjust("1 second");
-        assert.isFalse(sentNext());
-        yield* Deferred.succeed(answer, undefined);
-        yield* TestClock.adjust("1 second");
-        assert.isTrue(sentNext());
-      }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
+        },
+      });
+      yield* thread.turn("Spawn.");
+      const rootTurn = makeSourceTurn({
+        id: "provider-turn-root",
+        ordinal: 1,
+        nativeId: "fake-codex-turn-1",
+        providerThreadId: thread.currentProviderThread().id,
+        now: yield* DateTime.now,
+      });
+      const next = stopping ? "thread/read" : "thread/revert";
+      const before = controller.requests().length;
+      const sentNext = () =>
+        controller
+          .requests()
+          .slice(before)
+          .some(
+            ({ method, params }) =>
+              method === next &&
+              (params as { readonly threadId?: string }).threadId === nativeThreadId(),
+          );
+      holdStep = true;
+      yield* thread
+        .rollback(
+          { type: "thread_start", checkpointId: CheckpointId.make("cp-1"), appRunOrdinal: 0 },
+          [rootTurn],
+        )
+        .pipe(Effect.exit, Effect.forkChild({ startImmediately: true }));
+      yield* TestClock.adjust("1 second");
+      holdResume = true;
+      const resuming = yield* harness.session
+        .resumeThread({ providerThread: thread.currentProviderThread() })
+        .pipe(Effect.forkChild({ startImmediately: true }));
+      yield* TestClock.adjust("1 second");
+      yield* Fiber.interrupt(resuming);
+      yield* Deferred.succeed(step, undefined);
+      yield* TestClock.adjust("1 second");
+      assert.isFalse(sentNext());
+      yield* Deferred.succeed(answer, undefined);
+      yield* TestClock.adjust("1 second");
+      assert.isTrue(sentNext());
+    }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
   );
 
   it.effect("pauses a restarted goal behind a read of it that was given up on", () =>
@@ -6205,6 +6277,52 @@ describe("CodexAdapter session lifecycle & initialize", () => {
         yield* passBusyTime(controller, 660);
         assert.isUndefined(exited.pollUnsafe());
       }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
+  );
+
+  it.effect("sends a fork's unarchive only once the requests ahead are answered", () =>
+    Effect.gen(function* () {
+      const rejected = yield* Deferred.make<void>();
+      const answer = yield* Deferred.make<void>();
+      let forks = 0;
+      const { harness, thread, controller } = yield* openCodexHarness({
+        scenario: "fork-unarchive-behind-held-request",
+        client: {
+          onRequest: (method, params, _ctrl, fallback) => {
+            if (method === "thread/unarchive") return Effect.succeed({});
+            if (method === "thread/resume") {
+              return Deferred.await(answer).pipe(Effect.andThen(fallback()));
+            }
+            if (method !== "thread/fork" || (forks += 1) > 1) return fallback();
+            const { threadId } = params as { readonly threadId: string };
+            return Deferred.await(rejected).pipe(
+              Effect.andThen(
+                Effect.fail(codexRpcError(method, -32600, `session ${threadId} is archived`)),
+              ),
+            );
+          },
+        },
+      });
+      const unarchived = () =>
+        controller.requests().some(({ method }) => method === "thread/unarchive");
+      yield* harness.session
+        .forkThread({
+          sourceProviderThread: thread.currentProviderThread(),
+          targetThreadId: ThreadId.make("thread-forked"),
+        })
+        .pipe(Effect.exit, Effect.forkChild({ startImmediately: true }));
+      yield* TestClock.adjust("1 second");
+      const resuming = yield* harness.session
+        .resumeThread({ providerThread: thread.currentProviderThread() })
+        .pipe(Effect.forkChild({ startImmediately: true }));
+      yield* TestClock.adjust("1 second");
+      yield* Fiber.interrupt(resuming);
+      yield* Deferred.succeed(rejected, undefined);
+      yield* TestClock.adjust("1 second");
+      assert.isFalse(unarchived());
+      yield* Deferred.succeed(answer, undefined);
+      yield* TestClock.adjust("1 second");
+      assert.isTrue(unarchived());
+    }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
   );
 
   it.effect("sends no fork behind a request given up on while the fork was prepared", () =>

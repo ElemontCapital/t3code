@@ -668,6 +668,8 @@ const MCP_APP_CAPTURE_TIMEOUT = "20 seconds";
 const CODEX_UNLOAD_INTERRUPT_WAIT = "2 seconds";
 // Codex announces a turn a moment after it answers its turn/start.
 const CODEX_LOST_TURN_SETTLE = "2 seconds";
+const CODEX_UNCONFIRMED_TURN =
+  "Codex did not confirm that this turn stopped. Send your message again to check.";
 const CODEX_JOINED_STOPPED_TURN =
   "Codex added this message to a turn that was already being stopped. Send it again.";
 // Session setup and turn start requests answer promptly, so this long without one needs a check.
@@ -3742,16 +3744,6 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               true,
             );
         // The retry that follows can still fail; the thread is unarchived either way.
-        const unarchiveNativeThread = (threadId: string) =>
-          watchPastCaller(
-            "thread/unarchive",
-            threadId,
-            client.raw
-              .request("thread/unarchive", { threadId })
-              .pipe(Effect.tap(() => Effect.sync(() => archivedThreads.delete(threadId)))),
-            (answer) => answer,
-            markRequestAbandoned(threadId, "thread/unarchive"),
-          );
         // Counted until Codex answers, so renames wait and the thread is not idle. A request
         // nobody waits for stops holding the thread busy at the request limit, but renames still
         // wait: Codex would hold one, and the thread's later requests, behind the resume.
@@ -4029,6 +4021,27 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
             Effect.ensuring(marker.end),
           );
         });
+        const unarchiveNativeThread = (threadId: string) =>
+          awaitThreadQueue(threadId).pipe(
+            Effect.andThen(
+              watchPastCaller(
+                "thread/unarchive",
+                threadId,
+                client.raw
+                  .request("thread/unarchive", { threadId })
+                  .pipe(Effect.tap(() => Effect.sync(() => archivedThreads.delete(threadId)))),
+                (answer) => answer,
+                markRequestAbandoned(threadId, "thread/unarchive"),
+              ),
+            ),
+          );
+        // For a mutation that is sent late, such as after paging through the history.
+        const holdFreeThreadQueue =
+          (method: string, nativeThreadId: string) =>
+          <A, E, R>(request: Effect.Effect<A, E, R>) =>
+            awaitThreadQueue(nativeThreadId).pipe(
+              Effect.andThen(request.pipe(holdThreadQueue(method, nativeThreadId))),
+            );
         const dropPendingTurn = (nativeThreadId: string, pendingTurn: PendingCodexTurn) =>
           Ref.update(pendingRootTurns, (current) => {
             if (current.get(nativeThreadId) !== pendingTurn) return current;
@@ -9561,7 +9574,8 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
 
         // Codex queues an unload's unsubscribe behind an unanswered turn/start, so T3 can miss
         // the end of the turn it starts. An interrupt that names no turn stops it, queued or
-        // running, and T3 ends it itself.
+        // running, and T3 ends it itself. Unless Codex confirms it, the thread's next start asks
+        // again, as it does after a lost turn/start.
         const endUnheardTurn = (nativeThreadId: string, context: ActiveCodexTurnContext) =>
           interruptNativeTurn(nativeThreadId, "").pipe(
             withAppServerDeadline(
@@ -9569,24 +9583,56 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               nativeThreadId,
               markRequestAbandoned(nativeThreadId, "turn/interrupt"),
             ),
+            Effect.as(true),
             Effect.catch((cause) =>
-              Effect.logWarning("orchestration-v2.codex-unloaded-turn-interrupt-failed", {
-                nativeThreadId,
-                nativeTurnId: context.nativeTurnId,
-                cause,
+              isCodexNoTurnToInterruptError(cause)
+                ? Effect.succeed(true)
+                : Effect.logWarning("orchestration-v2.codex-unloaded-turn-interrupt-failed", {
+                    nativeThreadId,
+                    nativeTurnId: context.nativeTurnId,
+                    cause,
+                  }).pipe(Effect.as(false)),
+            ),
+            Effect.flatMap((confirmed) =>
+              Effect.gen(function* () {
+                if (!confirmed) yield* guardNextStart(nativeThreadId, context);
+                const stopped =
+                  context.stopRequested === true ||
+                  context.stoppedStart === true ||
+                  (yield* Ref.get(interruptingNativeTurns)).has(context.nativeTurnId);
+                yield* finalizeCodexTurn({
+                  context,
+                  nativeTurnId: context.nativeTurnId,
+                  completedAt: yield* DateTime.now,
+                  ...(confirmed || stopped
+                    ? { status: "interrupted" as const }
+                    : { status: "failed" as const, failureMessage: CODEX_UNCONFIRMED_TURN }),
+                });
+                yield* endOrphanTurn(nativeThreadId, context.nativeTurnId);
               }),
             ),
-            Effect.andThen(DateTime.now),
-            Effect.flatMap((completedAt) =>
-              finalizeCodexTurn({
-                context,
-                nativeTurnId: context.nativeTurnId,
-                status: "interrupted",
-                completedAt,
-              }),
-            ),
-            Effect.andThen(endOrphanTurn(nativeThreadId, context.nativeTurnId)),
           );
+        const guardNextStart = Effect.fnUntraced(function* (
+          nativeThreadId: string,
+          context: ActiveCodexTurnContext,
+        ) {
+          const stopped = stoppedStarts.get(nativeThreadId);
+          if (stopped !== undefined) {
+            stopped.lost = true;
+            return;
+          }
+          const handled = yield* Deferred.make<void, CodexAppServerRetiredError>();
+          yield* Deferred.succeed(handled, undefined);
+          stoppedStarts.set(nativeThreadId, {
+            pendingTurn: {
+              turnInput: context.input,
+              sentSecond: Math.floor(DateTime.toEpochMillis(context.startedAt) / 1000),
+            },
+            handled,
+            forget: Effect.void,
+            lost: true,
+          });
+        });
 
         const finalizeCodexTurn = (input: {
           readonly context: ActiveCodexTurnContext;
@@ -10514,10 +10560,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
             Effect.catchTags({
               CodexAppServerRequestError: (cause) => {
                 if (/\bsession \S+ is archived\b|\bcodex unarchive\b/i.test(cause.errorMessage)) {
-                  return awaitThreadQueue(threadId).pipe(
-                    Effect.andThen(unarchiveNativeThread(threadId)),
-                    Effect.andThen(resume),
-                  );
+                  return unarchiveNativeThread(threadId).pipe(Effect.andThen(resume));
                 }
                 if (/\bthread \S+ is closing\b/i.test(cause.errorMessage)) {
                   const closing = threadClosings.get(threadId);
@@ -13294,14 +13337,14 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                 Effect.andThen(
                   keptNativeTurnId === null
                     ? revertCodexThreadFromKnownTurns(client, threadId, nativeTurnIds, (method) =>
-                        holdThreadQueue(method, threadId),
+                        holdFreeThreadQueue(method, threadId),
                       )
                     : revertCodexThreadAfterTurn(
                         client,
                         threadId,
                         keptNativeTurnId,
                         numTurns,
-                        (method) => holdThreadQueue(method, threadId),
+                        (method) => holdFreeThreadQueue(method, threadId),
                       ),
                 ),
               );
@@ -13424,7 +13467,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                       client,
                       response.thread.id,
                       boundary.rollbackTurnCount,
-                      (method) => holdThreadQueue(method, response.thread.id),
+                      (method) => holdFreeThreadQueue(method, response.thread.id),
                     ),
                   ),
                   Effect.mapError(

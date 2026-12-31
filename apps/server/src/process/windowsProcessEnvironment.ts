@@ -137,24 +137,27 @@ export const readNativeWindowsProcessEnvironments = (
         }
         processes.set(pid, { parentPid, value, commandLine: cmdBuf.toString("utf16le") });
       } finally {
-        if (unreadable !== undefined && !processes.has(pid)) {
-          const exitCode = Buffer.alloc(4);
-          const known = load({
+        try {
+          if (unreadable !== undefined && !processes.has(pid)) {
+            const exitCode = Buffer.alloc(4);
+            const known = load({
+              library: KERNEL32,
+              funcName: "GetExitCodeProcess",
+              retType: DataType.I32,
+              paramsType: [DataType.BigInt, DataType.U8Array],
+              paramsValue: [handle, exitCode],
+            }) as number;
+            if (known === 0 || exitCode.readUInt32LE(0) === STILL_ACTIVE) unread.add(pid);
+          }
+        } finally {
+          load({
             library: KERNEL32,
-            funcName: "GetExitCodeProcess",
+            funcName: "CloseHandle",
             retType: DataType.I32,
-            paramsType: [DataType.BigInt, DataType.U8Array],
-            paramsValue: [handle, exitCode],
-          }) as number;
-          if (known === 0 || exitCode.readUInt32LE(0) === STILL_ACTIVE) unread.add(pid);
+            paramsType: [DataType.BigInt],
+            paramsValue: [handle],
+          });
         }
-        load({
-          library: KERNEL32,
-          funcName: "CloseHandle",
-          retType: DataType.I32,
-          paramsType: [DataType.BigInt],
-          paramsValue: [handle],
-        });
       }
     }
     for (const pid of unread) unreadable?.add(pid);
