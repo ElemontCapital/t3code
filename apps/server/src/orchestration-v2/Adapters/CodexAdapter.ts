@@ -4076,7 +4076,9 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
             }
             yield* answers;
           }
-          if (sessionEnded()) return yield* new CodexAppServerClosedError();
+          if (sessionEnded() || (yield* client.terminated)) {
+            return yield* new CodexAppServerClosedError();
+          }
         });
         // Waits until Codex has answered every request queued ahead on the thread. It runs them in
         // order, so sending sooner gains nothing, and a lost answer would then hide whether what
@@ -4104,7 +4106,9 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
             Effect.ensuring(marker.end),
           );
           // Closing the session also ends the requests ahead, and nothing answers one sent now.
-          if (sessionEnded()) return yield* new CodexAppServerClosedError();
+          if (sessionEnded() || (yield* client.terminated)) {
+            return yield* new CodexAppServerClosedError();
+          }
         });
         const unarchiveNativeThread = (threadId: string) =>
           awaitThreadQueue(threadId).pipe(
@@ -12103,7 +12107,6 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               const unloads = unloadsOf(threadId);
               yield* rejectIfRetired.pipe(
                 Effect.andThen(awaitThreadQueue(threadId)),
-                Effect.andThen(rejectIfRetired),
                 Effect.andThen(
                   Effect.suspend(() =>
                     unloadsOf(threadId) === unloads

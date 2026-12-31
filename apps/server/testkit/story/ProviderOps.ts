@@ -36,6 +36,7 @@ interface ResumeThreadCallView extends CallViewBase {
 }
 
 interface InjectHistoryCallView extends CallViewBase {
+  readonly text: string;
   readonly providerThreadId: ProviderThreadId;
   readonly nativeThreadId: string | undefined;
 }

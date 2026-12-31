@@ -210,6 +210,7 @@ describe("Spec: Provider Switch & Context Handoff", () => {
       const injects = Story.call(codex.injectHistory, {
         threadId: t1,
         nativeThreadId: `native:codex:${t1}`,
+        text: /patch cache\.ts/,
       });
       return Story.make({
         name: "unsent-history",

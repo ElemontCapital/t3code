@@ -234,11 +234,14 @@ export const make = (input: {
           ? {
               injectHistory: Effect.fn("Story.StubAdapter.injectHistory")(function* ({
                 providerThread,
+                messages,
+                context,
               }: Parameters<
                 NonNullable<ProviderAdapter.ProviderAdapterSessionRuntime["injectHistory"]>
               >[0]) {
                 yield* calls.suspend("injectHistory", {
                   ...threadOf(providerThread),
+                  text: [context, ...messages.map((message) => message.text)].join("\n"),
                   nativeThreadId: providerThread.nativeThreadRef?.nativeId ?? undefined,
                 });
                 return true;
