@@ -1696,6 +1696,8 @@ interface PendingCodexTurn {
   sentSecond?: number;
   // Nobody waited for its turn/start and it passed the request limit unanswered.
   overdue?: boolean;
+  // An unload of its thread was sent while it was unanswered.
+  unloadSent?: boolean;
 }
 
 /** A turn no run owns, until Codex reports its end. */
@@ -3416,6 +3418,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               // turn/started named this start's turn.
               announced?: boolean;
               sentSecond?: number;
+              unloadSent?: boolean;
             }
           >(),
         );
@@ -10517,6 +10520,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               announced: false,
               sentSecond: 0,
               overdue: false,
+              unloadSent: false,
             };
             yield* Ref.update(pendingRootTurns, (current) => {
               const updated = new Map(current);
@@ -10568,6 +10572,25 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           };
           stoppedStarts.set(threadId, stopped);
           let closed = false;
+          // Codex queues an unsubscribe behind the start, and it can beat the turn's turn/started,
+          // which the turn's own Stop would then wait for in vain. An interrupt that names no
+          // turn needs neither.
+          const endUnloadedStart = Effect.suspend(() => endLostTurn(threadId, stopped)).pipe(
+            Effect.andThen(Effect.suspend(() => dropPendingTurn(threadId, pendingTurn))),
+            Effect.catch((cause) =>
+              Effect.logWarning("orchestration-v2.codex-stopped-turn-check-failed", {
+                nativeThreadId: threadId,
+                cause,
+              }).pipe(
+                // The thread's next start asks again.
+                Effect.andThen(
+                  Effect.sync(() => {
+                    stopped.lost = true;
+                  }),
+                ),
+              ),
+            ),
+          );
           // turn/started can come before the answer, which may never come.
           const stopAnnouncedTurn = Effect.gen(function* () {
             const announced = startedRootTurn(
@@ -10595,19 +10618,23 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               onSuccess: ({ turn }) =>
                 stopped.claimed
                   ? Effect.void
-                  : interruptStoppedTurn(threadId, pendingTurn, turn, previousTurns),
+                  : pendingTurn.unloadSent
+                    ? endUnloadedStart
+                    : interruptStoppedTurn(threadId, pendingTurn, turn, previousTurns),
               onFailure: (error) =>
                 stopped.claimed
                   ? Effect.void
                   : isCodexRejection(error)
                     ? // Rejected, so no turn started. Drop the entry, or a later turn would take it.
                       dropPendingTurn(threadId, pendingTurn)
-                    : // Codex may have started a turn, and only turn/started could have named it.
-                      interruptStoppedTurn(threadId, pendingTurn, undefined, previousTurns).pipe(
-                        Effect.map((ended) => {
-                          if (!ended) stopped.lost = true;
-                        }),
-                      ),
+                    : pendingTurn.unloadSent
+                      ? endUnloadedStart
+                      : // Codex may have started a turn, and only turn/started could have named it.
+                        interruptStoppedTurn(threadId, pendingTurn, undefined, previousTurns).pipe(
+                          Effect.map((ended) => {
+                            if (!ended) stopped.lost = true;
+                          }),
+                        ),
             }),
           );
           yield* stopAnnouncedTurn.pipe(
@@ -12022,6 +12049,12 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           unloadThread: Effect.fn("CodexAdapter.unloadThread")(
             function* (unloadInput) {
               const nativeThreadId = yield* getNativeThreadId(unloadInput.providerThread);
+              for (const pending of [
+                stoppedStarts.get(nativeThreadId)?.pendingTurn,
+                (yield* Ref.get(pendingRootTurns)).get(nativeThreadId),
+              ]) {
+                if (pending !== undefined) pending.unloadSent = true;
+              }
               sessionApprovals.delete(nativeThreadId);
               // Another writer can take an unloaded thread, so its goal is no longer T3's to pause.
               restartLoads.delete(nativeThreadId);

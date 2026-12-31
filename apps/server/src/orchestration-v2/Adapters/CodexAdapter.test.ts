@@ -3875,7 +3875,7 @@ describe("CodexAdapter session lifecycle & initialize", () => {
     }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
   );
 
-  it.effect("lets a thread be unloaded once its stopped turn/start passes the limit", () =>
+  it.effect("reads a thread as idle once its stopped turn/start passes the limit", () =>
     Effect.gen(function* () {
       const { stuck, onRequest } = makeStuckStarts();
       const busyThread = makeBusyThread();
@@ -3892,6 +3892,86 @@ describe("CodexAdapter session lifecycle & initialize", () => {
       assert.isTrue(yield* pending());
       yield* passBusyTime(controller, 660);
       assert.isFalse(yield* pending());
+      // Codex has not answered it, so the next start still waits.
+      const starts = () =>
+        controller.requests().filter(({ method }) => method === "turn/start").length;
+      const sent = starts();
+      yield* thread
+        .startTurn("Again")
+        .pipe(Effect.exit, Effect.forkChild({ startImmediately: true }));
+      yield* TestClock.adjust("1 second");
+      assert.equal(starts(), sent);
+    }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
+  );
+
+  // Codex queues the unsubscribe behind the start, so it can run before the turn is announced.
+  it.effect.each([
+    "it was stopped",
+    "it was stopped, before the limit",
+    "it failed at the limit",
+  ] as const)("ends a turn that starts after an unload was sent, when %s", (how) =>
+    Effect.gen(function* () {
+      const answer = yield* Deferred.make<void>();
+      const interrupts: Array<string> = [];
+      const busyThread = makeBusyThread();
+      let stuck = false;
+      const { harness, thread, controller } = yield* openCodexHarness({
+        scenario: `unloaded-start-${how.replaceAll(/[ ,]+/g, "-")}`,
+        client: {
+          onTurnStart: busyThread.onTurnStart,
+          onRequest: (method, params, _ctrl, fallback) => {
+            const { threadId, turnId } = params as {
+              readonly threadId: string;
+              readonly turnId?: string;
+            };
+            if (threadId === busyThread.busy.threadId || !stuck) return fallback();
+            if (method === "turn/start") {
+              return Deferred.await(answer).pipe(
+                Effect.as({
+                  turn: {
+                    id: "late-turn",
+                    items: [],
+                    itemsView: "notLoaded",
+                    status: "inProgress",
+                    error: null,
+                    startedAt: null,
+                    completedAt: null,
+                    durationMs: null,
+                  },
+                }),
+              );
+            }
+            if (method === "thread/unsubscribe") {
+              return Deferred.await(answer).pipe(Effect.andThen(fallback()));
+            }
+            if (method === "thread/read") {
+              return Effect.succeed({ thread: { status: { type: "active", activeFlags: [] } } });
+            }
+            if (method === "turn/interrupt") {
+              interrupts.push(turnId!);
+              return Effect.succeed({});
+            }
+            return fallback();
+          },
+        },
+      });
+      yield* busyThread.start(harness);
+      stuck = true;
+      const starting = yield* thread
+        .startTurn("Run a command.")
+        .pipe(Effect.exit, Effect.forkChild({ startImmediately: true }));
+      yield* TestClock.adjust("1 second");
+      if (how !== "it failed at the limit") yield* Fiber.interrupt(starting);
+      if (how !== "it was stopped, before the limit") yield* passBusyTime(controller, 660);
+      const unload = yield* harness.session.unloadThread!({
+        providerThread: thread.currentProviderThread(),
+      }).pipe(Effect.exit, Effect.forkChild({ startImmediately: true }));
+      // The session manager gives an unload 10 seconds.
+      yield* TestClock.adjust("10 seconds");
+      yield* Fiber.interrupt(unload);
+      yield* Deferred.succeed(answer, undefined);
+      yield* TestClock.adjust("10 seconds");
+      assert.include(interrupts, "");
     }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
   );
 
