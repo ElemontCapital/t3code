@@ -4068,6 +4068,7 @@ describe("CodexAdapter session lifecycle & initialize", () => {
       }
       yield* Deferred.succeed(answer, undefined);
       yield* TestClock.adjust("10 seconds");
+      if (!stopped) yield* Fiber.join(starting);
       assert.include(interrupts, "");
       assert.equal(harness.eventsOf("turn.terminal").at(-1)?.status, "interrupted");
     }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
@@ -4140,6 +4141,9 @@ describe("CodexAdapter session lifecycle & initialize", () => {
   it.effect.each([
     "the old turn is reported after the next start",
     "the next start joins the old turn",
+    "the next start joins a stopped turn never announced",
+    "the next start already waits",
+    "a compaction already waits",
     "the old turn had completed",
   ] as const)("guards after a refused interrupt when %s", (how) =>
     Effect.gen(function* () {
@@ -4148,6 +4152,10 @@ describe("CodexAdapter session lifecycle & initialize", () => {
       const nextAnswer = yield* Deferred.make<void>();
       const interrupts: Array<string> = [];
       let turnStarts = 0;
+      const waits = how === "the next start already waits" || how === "a compaction already waits";
+      const joins =
+        how === "the next start joins the old turn" ||
+        how === "the next start joins a stopped turn never announced";
       const started = (id: string) => ({
         turn: {
           id,
@@ -4171,9 +4179,7 @@ describe("CodexAdapter session lifecycle & initialize", () => {
                 return Deferred.await(answer).pipe(Effect.as(started("old-turn")));
               }
               return Deferred.await(nextAnswer).pipe(
-                Effect.as(
-                  started(how === "the next start joins the old turn" ? "old-turn" : "new-turn"),
-                ),
+                Effect.as(started(joins ? "old-turn" : "new-turn")),
               );
             }
             if (method === "thread/unsubscribe") {
@@ -4193,16 +4199,46 @@ describe("CodexAdapter session lifecycle & initialize", () => {
           },
         },
       });
-      yield* thread
+      const starting = yield* thread
         .startTurn("Run a command.")
         .pipe(Effect.exit, Effect.forkChild({ startImmediately: true }));
       yield* TestClock.adjust("5 seconds");
-      yield* harness.session.unloadThread!({ providerThread: thread.currentProviderThread() }).pipe(
-        Effect.exit,
-        Effect.forkChild({ startImmediately: true }),
-      );
+      if (waits || how === "the next start joins a stopped turn never announced") {
+        yield* Fiber.interrupt(starting);
+      }
+      const unload = yield* harness.session.unloadThread!({
+        providerThread: thread.currentProviderThread(),
+      }).pipe(Effect.exit, Effect.forkChild({ startImmediately: true }));
+      if (waits) {
+        yield* TestClock.adjust("10 seconds");
+        yield* Fiber.interrupt(unload);
+        yield* controller.emitTurnStarted({ threadId: nativeThreadId(), turnId: "old-turn" });
+        yield* TestClock.adjust("1 second");
+      }
       yield* Deferred.succeed(answer, undefined);
       yield* TestClock.adjust("1 second");
+      if (waits) {
+        const sent = controller.requests().length;
+        yield* (
+          how === "a compaction already waits" ? thread.compact() : thread.startTurn("Again")
+        ).pipe(Effect.exit, Effect.forkChild({ startImmediately: true }));
+        yield* TestClock.adjust("1 second");
+        yield* Deferred.succeed(refusal, undefined);
+        yield* TestClock.adjust("10 seconds");
+        assert.deepEqual(
+          controller
+            .requests()
+            .slice(sent)
+            .map(({ method }) => method)
+            .filter((method) => method !== "config/read"),
+          [
+            "thread/read",
+            "turn/interrupt",
+            how === "a compaction already waits" ? "thread/compact/start" : "turn/start",
+          ],
+        );
+        return;
+      }
       if (how === "the old turn had completed") {
         yield* controller.completeTurn({
           threadId: nativeThreadId(),

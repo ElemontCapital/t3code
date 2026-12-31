@@ -10816,12 +10816,13 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               }),
             ),
             Effect.matchEffect({
-              onSuccess: ({ turn }) =>
-                stopped.claimed
-                  ? Effect.void
-                  : pendingTurn.unloadSent
-                    ? endUnloadedStart
-                    : interruptStoppedTurn(threadId, pendingTurn, turn, previousTurns),
+              onSuccess: ({ turn }) => {
+                if (stopped.claimed) return Effect.void;
+                stopped.turnId = turn.id;
+                return pendingTurn.unloadSent
+                  ? endUnloadedStart
+                  : interruptStoppedTurn(threadId, pendingTurn, turn, previousTurns);
+              },
               onFailure: (error) =>
                 stopped.claimed
                   ? Effect.void
@@ -11033,9 +11034,9 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                   yield* turnInput.onPromptOffer;
                   continue;
                 }
-                // Codex would queue the start behind a request given up on meanwhile.
-                if (abandonedRequests.has(threadId)) {
-                  yield* awaitThreadQueue(threadId).pipe((effect) =>
+                // Meanwhile a turn can be lost, or a request Codex queues the start behind given up on.
+                if (abandonedRequests.has(threadId) || stoppedStarts.get(threadId)?.lost) {
+                  yield* awaitStoppedStart(threadId).pipe((effect) =>
                     withRetryDeadline(effect, threadId),
                   );
                   continue;
@@ -11919,12 +11920,14 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
             function* (turnInput) {
               const threadId = yield* getNativeThreadId(turnInput.providerThread);
               yield* awaitStoppedStart(threadId);
-              // Another orphan turn can start, or a request be given up on, during either wait.
+              // Another orphan turn can start, a turn be lost, or a request be given up on, during
+              // any of these waits.
               while (true) {
                 const orphan = orphanTurns.get(threadId);
                 if (orphan !== undefined) yield* awaitOrphanEnd(threadId, orphan);
-                else if (abandonedRequests.has(threadId)) yield* awaitThreadQueue(threadId);
-                else break;
+                else if (abandonedRequests.has(threadId) || stoppedStarts.get(threadId)?.lost) {
+                  yield* awaitStoppedStart(threadId);
+                } else break;
               }
               yield* Ref.update(pendingRootTurns, (current) =>
                 new Map(current).set(threadId, { turnInput }),
