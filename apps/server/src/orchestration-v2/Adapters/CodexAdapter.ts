@@ -674,6 +674,8 @@ const CODEX_UNCONFIRMED_TURN =
   "Codex did not confirm that this turn stopped. Send your message again to check.";
 const CODEX_UNLOADED_BEFORE_START =
   "T3 unloaded this thread before your message was sent. Send it again.";
+const CODEX_UNLOADED_BEFORE_COMPACTION =
+  "T3 unloaded this thread before Codex compacted it. Compact it again.";
 const CODEX_JOINED_STOPPED_TURN =
   "Codex added this message to a turn that was already being stopped. Send it again.";
 // Session setup and turn start requests answer promptly, so this long without one needs a check.
@@ -707,6 +709,17 @@ class CodexAppServerRetiredError extends Schema.TaggedError<CodexAppServerRetire
     return "Codex app-server was retired and accepts no new work.";
   }
 }
+
+// T3's own reasons, which the user sees: ProviderAdapterProtocolError keeps its detail to the logs.
+class CodexTurnNotStartedError extends Schema.TaggedError<CodexTurnNotStartedError>()(
+  "CodexTurnNotStartedError",
+  { reason: Schema.String },
+) {
+  override get message() {
+    return this.reason;
+  }
+}
+
 const isCodexAppServerRetiredError = Schema.is(CodexAppServerRetiredError);
 
 function codexMcpAppResourceUri(item: CodexDynamicToolItem): string | undefined {
@@ -1637,6 +1650,8 @@ interface ActiveCodexTurnContext extends CodexSteerState {
   appliedServiceTier?: string;
   turnRetryAttempts?: Partial<Record<"capacity" | "lateInterrupt", number>>;
   turnRetryPending?: Deferred.Deferred<ActiveCodexTurnContext | undefined>;
+  /** Its thread's unloads when the turn registered; a retry is not sent once there are more. */
+  readonly unloads?: number;
   /** Stop reached this turn only after its run stopped waiting for it; it is never retried. */
   stopRequested?: true;
   // Stop came before Codex named the turn.
@@ -3015,9 +3030,9 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           retired ? Effect.fail(new CodexAppServerRetiredError()) : Effect.void,
         );
         yield* client.awaitTermination.pipe(Effect.catch(retireAppServer), Effect.forkScoped);
-        // Quiet tools keep an app-server quiet, so an overdue request probes it. Any message counts as
-        // an answer, except the overload error, and none can be read while a handler blocks T3's
-        // reads. Each request probes alone; a shared probe would cut a later window short.
+        // Quiet tools keep an app-server quiet, so an overdue request probes it. Any message counts
+        // as an answer, except the overload error, and none can be read while a handler blocks
+        // T3's reads. Each request probes alone; a shared probe would cut a later window short.
         const watchAppServer = Effect.gen(function* () {
           const before = yield* client.inbound;
           const probe = yield* client.request("thread/loaded/list", { limit: 1 }).pipe(
@@ -4440,6 +4455,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
             ...(input.waitForNativeStart ? { nativeStartReady: yield* Deferred.make<void>() } : {}),
             ...(input.hasPrompt ? { promptPending: true } : {}),
             ...(input.sentSecond === undefined ? {} : { sentSecond: input.sentSecond }),
+            ...(openingNativeThreadId == null ? {} : { unloads: unloadsOf(openingNativeThreadId) }),
             input: input.turnInput,
             projectionAppThread: input.turnInput.appThread,
             projectionThreadId: input.turnInput.threadId,
@@ -10231,29 +10247,30 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                       }),
                     );
                     if (!claimed) return;
+                    const retryInput: ProviderAdapter.ProviderAdapterTurnInput = {
+                      ...context.input,
+                      // A speed changed during the failed attempt outlives the retry.
+                      ...(context.appliedServiceTier === undefined
+                        ? {}
+                        : {
+                            modelSelection: {
+                              ...context.input.modelSelection,
+                              options: [
+                                ...(context.input.modelSelection.options ?? []).filter(
+                                  (option) =>
+                                    option.id !== "serviceTier" && option.id !== "fastMode",
+                                ),
+                                { id: "serviceTier", value: context.appliedServiceTier },
+                              ],
+                            },
+                          }),
+                      providerTurnOrdinal: context.providerTurnOrdinal + 1,
+                    };
+                    if (context.unloads !== undefined) {
+                      unloadsAtStart.set(retryInput, context.unloads);
+                    }
                     // Notifications before the RPC response also take the terminalization permit.
-                    yield* startNativeTurn(
-                      {
-                        ...context.input,
-                        // A speed changed during the failed attempt outlives the retry.
-                        ...(context.appliedServiceTier === undefined
-                          ? {}
-                          : {
-                              modelSelection: {
-                                ...context.input.modelSelection,
-                                options: [
-                                  ...(context.input.modelSelection.options ?? []).filter(
-                                    (option) =>
-                                      option.id !== "serviceTier" && option.id !== "fastMode",
-                                  ),
-                                  { id: "serviceTier", value: context.appliedServiceTier },
-                                ],
-                              },
-                            }),
-                        providerTurnOrdinal: context.providerTurnOrdinal + 1,
-                      },
-                      [],
-                    ).pipe(
+                    yield* startNativeTurn(retryInput, []).pipe(
                       Effect.catch((cause) =>
                         Effect.gen(function* () {
                           if (yield* Deferred.isDone(pending)) return;
@@ -10959,9 +10976,10 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                   cause,
                 }).pipe(
                   Effect.andThen(
-                    toProtocolError(
-                      "Codex did not confirm that the stopped turn ended; the new turn was not started.",
-                    ),
+                    new CodexTurnNotStartedError({
+                      reason:
+                        "Codex did not confirm that the stopped turn ended; the new turn was not started.",
+                    }),
                   ),
                 ),
               ),
@@ -11015,10 +11033,32 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
             });
             return yield* error;
           }
-          return yield* toProtocolError(
-            `Codex did not report the end of the previous turn within ${CODEX_APP_SERVER_REQUEST_DEADLINE}; the new turn was not started.`,
-          );
+          return yield* new CodexTurnNotStartedError({
+            reason: `Codex did not report the end of the previous turn within ${CODEX_APP_SERVER_REQUEST_DEADLINE}; the new turn was not started.`,
+          });
         });
+
+        // T3 could miss the end of a turn on an unloaded thread. The next send loads it again.
+        const refuseIfUnloaded = (
+          turnInput: ProviderAdapter.ProviderAdapterTurnInput,
+          threadId: string,
+          unloads: number,
+          reason: string,
+        ) =>
+          Effect.suspend(() =>
+            unloadsOf(threadId) === unloads
+              ? Effect.void
+              : Effect.fail(
+                  new ProviderAdapter.ProviderAdapterTurnStartError({
+                    driver: CODEX_PROVIDER,
+                    threadId: turnInput.threadId,
+                    providerThreadId: turnInput.providerThread.id,
+                    runId: turnInput.runId,
+                    cause: new CodexTurnNotStartedError({ reason }),
+                    refusedBeforePrompt: true,
+                  }),
+                ),
+          );
 
         const startNativeTurn = Effect.fn("CodexAdapter.startNativeTurn")(
           function* (
@@ -11050,20 +11090,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                   return yield* retryExpired();
                 if (Deferred.isDoneUnsafe(continuation.stop)) return yield* retryStopped;
               }
-              // T3 could miss the end of a turn on an unloaded thread. The next send loads it again.
-              if (unloadsOf(threadId) !== unloads) {
-                return yield* new ProviderAdapter.ProviderAdapterTurnStartError({
-                  driver: CODEX_PROVIDER,
-                  threadId: turnInput.threadId,
-                  providerThreadId: turnInput.providerThread.id,
-                  runId: turnInput.runId,
-                  cause: new ProviderAdapter.ProviderAdapterProtocolError({
-                    driver: CODEX_PROVIDER,
-                    detail: CODEX_UNLOADED_BEFORE_START,
-                  }),
-                  refusedBeforePrompt: true,
-                });
-              }
+              yield* refuseIfUnloaded(turnInput, threadId, unloads, CODEX_UNLOADED_BEFORE_START);
               const orphan = orphanTurns.get(threadId);
               if (orphan !== undefined) {
                 yield* awaitOrphanEnd(threadId, orphan).pipe((effect) =>
@@ -11119,19 +11146,13 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               }
               // Codex adds a prompt to a turn still running, and T3 had given that one up.
               if (lostTurns.get(threadId)?.ids.has(started.turn.id)) {
-                return yield* new ProviderAdapter.ProviderAdapterProtocolError({
-                  driver: CODEX_PROVIDER,
-                  detail: CODEX_JOINED_STOPPED_TURN,
-                });
+                return yield* new CodexTurnNotStartedError({ reason: CODEX_JOINED_STOPPED_TURN });
               }
               // A turn/started notification may have registered and completed this turn already.
               if ((yield* Ref.get(pendingRootTurns)).get(threadId) !== pendingTurn) return;
               // T3 can end a turn before Codex does, and Codex then still adds a prompt to it.
               if ((yield* Ref.get(terminalizedNonCompletedNativeTurns)).has(started.turn.id)) {
-                return yield* new ProviderAdapter.ProviderAdapterProtocolError({
-                  driver: CODEX_PROVIDER,
-                  detail: CODEX_JOINED_STOPPED_TURN,
-                });
+                return yield* new CodexTurnNotStartedError({ reason: CODEX_JOINED_STOPPED_TURN });
               }
               yield* registerRootTurn({
                 ...pendingTurn,
@@ -11972,6 +11993,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           compactThread: Effect.fn("CodexAdapter.compactThread")(
             function* (turnInput) {
               const threadId = yield* getNativeThreadId(turnInput.providerThread);
+              const unloads = unloadsOf(threadId);
               yield* awaitStoppedStart(threadId);
               // Another orphan turn can start, a turn be lost, or a request be given up on, during
               // any of these waits.
@@ -11982,6 +12004,12 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                   yield* awaitStoppedStart(threadId);
                 } else break;
               }
+              yield* refuseIfUnloaded(
+                turnInput,
+                threadId,
+                unloads,
+                CODEX_UNLOADED_BEFORE_COMPACTION,
+              );
               yield* Ref.update(pendingRootTurns, (current) =>
                 new Map(current).set(threadId, { turnInput }),
               );

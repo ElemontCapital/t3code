@@ -59,6 +59,7 @@ import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import * as AdapterHarness from "@t3tools/provider-testing/adapterHarness";
+import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
@@ -1972,7 +1973,9 @@ describe("CodexAdapter session lifecycle & initialize", () => {
           .pipe(Effect.exit, Effect.forkChild({ startImmediately: true }));
         yield* passBusyTime(controller, 150);
         const settled = yield* Fiber.join(next);
-        const failure = Exit.isFailure(settled) ? Cause.pretty(settled.cause) : "";
+        const failure = Exit.isFailure(settled)
+          ? makeProviderFailure({ cause: settled.cause }).message
+          : "";
         if (!busy) {
           assert.include(failure, "did not answer turn/interrupt within 2 minutes");
           assert.isTrue(Exit.isFailure(yield* harness.awaitStreamExit()));
@@ -2856,9 +2859,9 @@ describe("CodexAdapter session lifecycle & initialize", () => {
         yield* TestClock.adjust("1 second");
       } else {
         const failure = yield* Fiber.join(next);
-        assert.include(
-          Exit.isFailure(failure) ? Cause.pretty(failure.cause) : "",
-          "Codex added this message to a turn that was already being stopped.",
+        assert.equal(
+          Exit.isFailure(failure) ? makeProviderFailure({ cause: failure.cause }).message : "",
+          "Codex added this message to a turn that was already being stopped. Send it again.",
         );
       }
       assert.notInclude(interrupts, "ended-turn");
@@ -2867,7 +2870,7 @@ describe("CodexAdapter session lifecycle & initialize", () => {
     }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
   );
 
-  it.effect.each(["during the offer", "during config/read"] as const)(
+  it.effect.each(["during the offer", "during config/read", "during thread/goal/get"] as const)(
     "sends no message whose thread is unloaded %s",
     (when) =>
       Effect.gen(function* () {
@@ -2878,13 +2881,18 @@ describe("CodexAdapter session lifecycle & initialize", () => {
         const { harness, thread, controller } = yield* openCodexHarness({
           scenario: `unloaded-${when.replaceAll(/[ /]/g, "-")}`,
           client: {
-            onRequest: (method, _params, _ctrl, fallback) =>
-              hanging && method === "config/read"
+            onRequest: (method, params, _ctrl, fallback) => {
+              const { threadId } = params as { readonly threadId: string };
+              if (method === "thread/goal/set") {
+                return Effect.succeed({ goal: codexGoal(threadId, "paused") });
+              }
+              return hanging && when.endsWith(method)
                 ? Deferred.succeed(reading, undefined).pipe(
                     Effect.andThen(Deferred.await(read)),
                     Effect.andThen(fallback()),
                   )
-                : fallback(),
+                : fallback();
+            },
           },
         });
         const unload = harness.session.unloadThread!({
@@ -2892,7 +2900,7 @@ describe("CodexAdapter session lifecycle & initialize", () => {
         }).pipe(Effect.orDie);
         hanging = when !== "during the offer";
         const starting = yield* thread
-          .startTurn("Run a command.", {
+          .startTurn(when === "during thread/goal/get" ? "/goal ship it" : "Run a command.", {
             onPromptOffer: Effect.suspend(() => {
               offers += 1;
               return when === "during the offer" ? unload : Effect.void;
@@ -2905,7 +2913,10 @@ describe("CodexAdapter session lifecycle & initialize", () => {
           yield* Deferred.succeed(read, undefined);
         }
         const failure = yield* Fiber.join(starting);
-        assert.include(Cause.pretty(Cause.fail(failure)), "Send it again.");
+        assert.equal(
+          makeProviderFailure({ cause: failure }).message,
+          "T3 unloaded this thread before your message was sent. Send it again.",
+        );
         // The agent got nothing, so history staged for the message is sent with the next one.
         assert.isTrue(
           Predicate.hasProperty(failure, "cause") &&
@@ -2916,6 +2927,80 @@ describe("CodexAdapter session lifecycle & initialize", () => {
         const sent = controller.requests().map(({ method }) => method);
         assert.notInclude(sent, "turn/start");
         assert.notInclude(sent, "turn/interrupt");
+      }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
+  );
+
+  it.effect("sends no compaction whose thread is unloaded while it waits", () =>
+    Effect.gen(function* () {
+      const sent = yield* Deferred.make<void>();
+      const answer = yield* Deferred.make<void>();
+      const { harness, thread, controller } = yield* openCodexHarness({
+        scenario: "unloaded-before-compaction",
+        client: {
+          onRequest: (method, _params, _ctrl, fallback) =>
+            method === "turn/start"
+              ? Deferred.succeed(sent, undefined).pipe(
+                  Effect.andThen(Deferred.await(answer)),
+                  Effect.andThen(fallback()),
+                )
+              : fallback(),
+        },
+      });
+      const starting = yield* thread
+        .startTurn("Run a command.")
+        .pipe(Effect.forkChild({ startImmediately: true }));
+      yield* Deferred.await(sent);
+      yield* Fiber.interrupt(starting);
+      const compacting = yield* thread
+        .compact()
+        .pipe(Effect.flip, Effect.forkChild({ startImmediately: true }));
+      yield* TestClock.adjust("1 second");
+      yield* harness.session.unloadThread!({ providerThread: thread.currentProviderThread() }).pipe(
+        Effect.forkChild({ startImmediately: true }),
+      );
+      yield* Deferred.succeed(answer, undefined);
+      yield* TestClock.adjust("10 seconds");
+      assert.equal(
+        makeProviderFailure({ cause: yield* Fiber.join(compacting) }).message,
+        "T3 unloaded this thread before Codex compacted it. Compact it again.",
+      );
+      assert.isFalse(controller.requests().some(({ method }) => method === "thread/compact/start"));
+    }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
+  );
+
+  it.effect.each([false, true])(
+    "retries a turn that failed on capacity unless its thread was unloaded meanwhile: %s",
+    (unloaded) =>
+      Effect.gen(function* () {
+        let starts = 0;
+        const { harness, thread } = yield* openCodexHarness({
+          scenario: `unloaded-before-retry-${unloaded}`,
+          client: {
+            onTurnStart: ({ threadId, turnId, controller }) =>
+              (starts += 1) === 1
+                ? controller.completeTurn({
+                    threadId,
+                    turnId,
+                    status: "failed",
+                    error: {
+                      message: "Selected model is at capacity.",
+                      codexErrorInfo: "serverOverloaded",
+                    },
+                  })
+                : controller.completeTurn({ threadId, turnId, status: "completed" }),
+          },
+        });
+        const turn = yield* thread.startTurn("Run a command.");
+        yield* harness.awaitEventOf(
+          "turn_item.updated",
+          (e) => e.turnItem.type === "error" && e.turnItem.status === "running",
+        );
+        if (unloaded) {
+          yield* harness.session.unloadThread!({ providerThread: thread.currentProviderThread() });
+        }
+        yield* TestClock.adjust("10 seconds");
+        assert.equal((yield* turn.awaitTerminal()).status, unloaded ? "failed" : "completed");
+        assert.equal(starts, unloaded ? 1 : 2);
       }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
   );
 
