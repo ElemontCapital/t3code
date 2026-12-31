@@ -61,8 +61,10 @@ export const deliverContextHandoffs = Effect.fn("orchestrationV2.deliverContextH
     readonly budget: number | Effect.Effect<number, BudgetError>;
     readonly deferInline?: boolean;
     readonly alreadyDeliveredItemIds: ReadonlySet<string>;
+    /** Calls onSend right before the history is sent; an interruption before that delivered nothing. */
     readonly inject?: (
       history: ProviderAdapter.ProviderAdapterHistoricalContext,
+      onSend: () => void,
     ) => Effect.Effect<boolean, InjectError>;
     /** Whether a failed injection never reached the provider, so delivery is not in doubt. */
     readonly injectionRefused?: (error: InjectError) => boolean;
@@ -170,14 +172,21 @@ export const deliverContextHandoffs = Effect.fn("orchestrationV2.deliverContextH
       ) {
         return yield* new ContextHandoffDeliveryUncertainError();
       }
-      yield* persist("pending");
-      const injected = yield* input
-        .inject({ messages: selected.messages, context: selected.context })
-        .pipe(
-          Effect.tapError((error) =>
-            input.injectionRefused?.(error) === true ? unsent : Effect.void,
-          ),
-        );
+      let sent = false;
+      const injected = yield* persist("pending").pipe(
+        Effect.andThen(
+          input
+            .inject({ messages: selected.messages, context: selected.context }, () => {
+              sent = true;
+            })
+            .pipe(
+              Effect.tapError((error) =>
+                input.injectionRefused?.(error) === true ? unsent : Effect.void,
+              ),
+            ),
+        ),
+        Effect.onInterrupt(() => (sent ? Effect.void : unsent)),
+      );
       if (injected) {
         yield* persist("injected");
         return NOTHING_INLINE;

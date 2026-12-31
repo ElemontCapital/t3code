@@ -3438,10 +3438,14 @@ export const layer: Layer.Layer<
             ...(session.injectHistory === undefined
               ? {}
               : {
-                  inject: (history: ProviderAdapter.ProviderAdapterHistoricalContext) =>
+                  inject: (
+                    history: ProviderAdapter.ProviderAdapterHistoricalContext,
+                    onSend: () => void,
+                  ) =>
                     session.injectHistory!({
                       providerThread: targetThread,
                       ...history,
+                      onSend,
                     }),
                   injectionRefused: refusedBeforePrompt,
                 }),

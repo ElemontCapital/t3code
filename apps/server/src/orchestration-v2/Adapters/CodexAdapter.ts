@@ -729,11 +729,31 @@ class CodexAppServerClosedError extends Schema.TaggedError<CodexAppServerClosedE
     return "Codex app-server closed before it answered.";
   }
 }
+const isAppServerGoneError = Schema.is(
+  Schema.Union([
+    CodexAppServerClosedError,
+    CodexAppServerRetiredError,
+    CodexAppServerUnresponsiveError,
+  ]),
+);
+
 // Codex got nothing, so context staged for the request can go with the next one.
 class CodexRequestNotSentError extends Schema.TaggedError<CodexRequestNotSentError>()(
   "CodexRequestNotSentError",
   { cause: Schema.Defect() },
-) {}
+) {
+  /** Empty when the cause has its own text, or none that is safe to show. */
+  override get message() {
+    const { cause } = this;
+    if (isAppServerGoneError(cause)) {
+      return `Your message was not sent. ${cause.message} Send it again.`;
+    }
+    return isCodexAppServerRequestError(cause) &&
+      cause.code === CodexProtocol.CODEX_OVERLOADED_ERROR_CODE
+      ? "Your message was not sent, because Codex was overloaded. Send it again."
+      : "";
+  }
+}
 const beforeSending = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
   Effect.mapError(effect, (cause) => new CodexRequestNotSentError({ cause }));
 
@@ -10640,7 +10660,13 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
             counted.release,
           );
           // A retry checks the queue again: something can have been given up on meanwhile.
-          const resume = awaitThreadQueue(threadId).pipe(Effect.andThen(send));
+          const resume = awaitThreadQueue(threadId).pipe(
+            // Nothing was sent, so the next session can resume the thread.
+            Effect.catchTags({
+              CodexAppServerClosedError: () => Effect.fail(new CodexAppServerRetiredError()),
+            }),
+            Effect.andThen(send),
+          );
           return yield* resume.pipe(
             Effect.catchTags({
               CodexAppServerRequestError: (cause) => {
@@ -12059,7 +12085,9 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
             function* (input) {
               const threadId = yield* getNativeThreadId(input.providerThread);
               const unloads = unloadsOf(threadId);
-              yield* awaitThreadQueue(threadId).pipe(
+              yield* rejectIfRetired.pipe(
+                Effect.andThen(awaitThreadQueue(threadId)),
+                Effect.andThen(rejectIfRetired),
                 Effect.andThen(
                   Effect.suspend(() =>
                     unloadsOf(threadId) === unloads
@@ -12069,6 +12097,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                 ),
                 beforeSending,
               );
+              input.onSend?.();
               return yield* client
                 .request("thread/inject_items", {
                   threadId,
@@ -12077,10 +12106,16 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                 .pipe(
                   holdThreadQueue("thread/inject_items", threadId),
                   Effect.as(true),
-                  // Retry only unknown-method errors, which precede history mutation. Transport or payload errors leave delivery ambiguous.
+                  // An unknown method or a full queue precedes history mutation. Transport or payload errors leave delivery ambiguous.
                   Effect.catchTags({
                     CodexAppServerRequestError: (error) =>
-                      error.code === -32601 ? Effect.succeed(false) : Effect.fail(error),
+                      error.code === -32601
+                        ? Effect.succeed(false)
+                        : Effect.fail(
+                            error.code === CodexProtocol.CODEX_OVERLOADED_ERROR_CODE
+                              ? new CodexRequestNotSentError({ cause: error })
+                              : error,
+                          ),
                   }),
                 );
             },

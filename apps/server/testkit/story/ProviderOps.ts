@@ -35,6 +35,11 @@ interface ResumeThreadCallView extends CallViewBase {
   readonly nativeThreadId: string | undefined;
 }
 
+interface InjectHistoryCallView extends CallViewBase {
+  readonly providerThreadId: ProviderThreadId;
+  readonly nativeThreadId: string | undefined;
+}
+
 interface ResumeTurnCallView extends CallViewBase {
   readonly providerThreadId: ProviderThreadId;
 }
@@ -122,6 +127,7 @@ export interface ProviderOpSpec {
   readonly ensureThread: { readonly view: EnsureThreadCallView; readonly reply: never };
   readonly resumeThread: { readonly view: ResumeThreadCallView; readonly reply: never };
   readonly resumeTurn: { readonly view: ResumeTurnCallView; readonly reply: never };
+  readonly injectHistory: { readonly view: InjectHistoryCallView; readonly reply: never };
   readonly startTurn: { readonly view: StartTurnCallView; readonly reply: never };
   readonly compactThread: { readonly view: CompactThreadCallView; readonly reply: never };
   readonly steerTurn: { readonly view: SteerTurnCallView; readonly reply: never };
@@ -184,6 +190,7 @@ export const makeProviderOps = (instanceId?: ProviderInstanceId): ProviderOps =>
     ensureThread: op("ensureThread"),
     resumeThread: op("resumeThread"),
     resumeTurn: op("resumeTurn"),
+    injectHistory: op("injectHistory"),
     startTurn: op("startTurn"),
     compactThread: op("compactThread"),
     steerTurn: op("steerTurn"),

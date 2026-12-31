@@ -998,6 +998,8 @@ export interface ProviderAdapterSessionRuntime {
   readonly injectHistory?: (
     input: ProviderAdapterHistoricalContext & {
       readonly providerThread: OrchestrationV2ProviderThread;
+      /** Must be called right before the history is sent: until then, a Stop leaves it unsent. */
+      readonly onSend?: () => void;
     },
   ) => Effect.Effect<boolean, ProviderAdapterError>;
   readonly startTurn: (
