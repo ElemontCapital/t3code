@@ -1636,6 +1636,10 @@ interface ActiveCodexTurnContext extends CodexSteerState {
   stopRequested?: true;
   // Stop came before Codex named the turn.
   stoppedStart?: true;
+  // The second its turn/start was sent in.
+  readonly sentSecond?: number;
+  // Codex reported its end.
+  codexEnded?: true;
   closedCommandItemIds?: ReadonlySet<string>;
   /** Auto-review rationale by the command it denied; the declined item arrives after it. */
   autoReviewDenials?: Map<string, string>;
@@ -1764,6 +1768,8 @@ interface CodexStoppedStart {
   claimed?: true;
   // The answer could not be read and no turn has been named.
   lost?: true;
+  // The turn T3 knows it left running.
+  turnId?: string;
 }
 
 interface ActiveCodexProviderRetry {
@@ -4394,6 +4400,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           readonly startedAt: DateTime.Utc;
           readonly waitForNativeStart?: boolean;
           readonly unloadSent?: boolean;
+          readonly sentSecond?: number;
         }) {
           const existing = (yield* Ref.get(activeTurns)).get(input.nativeTurnId);
           if (existing !== undefined) {
@@ -4410,6 +4417,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           const context: ActiveCodexTurnContext = {
             ...(input.waitForNativeStart ? { nativeStartReady: yield* Deferred.make<void>() } : {}),
             ...(input.hasPrompt ? { promptPending: true } : {}),
+            ...(input.sentSecond === undefined ? {} : { sentSecond: input.sentSecond }),
             input: input.turnInput,
             projectionAppThread: input.turnInput.appThread,
             projectionThreadId: input.turnInput.threadId,
@@ -7628,9 +7636,8 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
             const beganAt = payload.turn.startedAt;
             if (
               lost !== undefined &&
-              beganAt != null &&
-              beganAt >= lost.from &&
-              beganAt < lost.before
+              (lost.ids.has(payload.turn.id) ||
+                (beganAt != null && beganAt >= lost.from && beganAt < lost.before))
             ) {
               lost.ids.add(payload.turn.id);
               yield* interruptNativeTurn(payload.threadId, payload.turn.id).pipe(
@@ -7649,14 +7656,15 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                 nativeTurnId: payload.turn.id,
                 startedAt: codexTimestamp(payload.turn.startedAt),
               });
+              // The unsubscribe is queued behind this start, so T3 can miss the turn's end.
+              const endUnheard = pendingRootTurn.unloadSent
+                ? endUnheardTurn(payload.threadId, registered).pipe(
+                    Effect.forkIn(scope, { startImmediately: true }),
+                  )
+                : undefined;
               const stopped = stoppedStarts.get(payload.threadId);
               if (stopped?.pendingTurn !== pendingRootTurn) {
-                // The unsubscribe is queued behind this start, so T3 can miss the turn's end.
-                if (pendingRootTurn.unloadSent) {
-                  yield* endUnheardTurn(payload.threadId, registered).pipe(
-                    Effect.forkIn(scope, { startImmediately: true }),
-                  );
-                }
+                if (endUnheard !== undefined) yield* endUnheard;
                 return;
               }
               // Stop came before this turn was named, so nothing else ends it.
@@ -7668,6 +7676,10 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               if (claimed === undefined) return;
               stopped.claimed = true;
               if (stopped.lost) stoppedStarts.delete(payload.threadId);
+              if (endUnheard !== undefined) {
+                yield* endUnheard;
+                return;
+              }
               yield* interruptClaimedTurn(payload.threadId, claimed).pipe(Effect.forkIn(scope));
               return;
             }
@@ -7720,7 +7732,10 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               // This turn shows that Codex accepted a load whose run already ended.
               if (endedLoad !== undefined) endedLoad.loaded = true;
               yield* setOrphanTurn(payload.threadId, payload.turn.id);
-              const stopping = goalStops.has(payload.threadId);
+              // An expired goal hold counts itself in goalStops while it pauses; that is no Stop.
+              const stopping =
+                (goalStops.get(payload.threadId) ?? 0) >
+                Number(pausingGoalThreads.has(payload.threadId));
               const objective = goalsByNativeThread.get(payload.threadId)?.objective;
               yield* (
                 keepsGoal
@@ -9595,7 +9610,9 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
             ),
             Effect.flatMap((confirmed) =>
               Effect.gen(function* () {
-                if (!confirmed) yield* guardNextStart(nativeThreadId, context);
+                if (!confirmed && !context.codexEnded) {
+                  yield* guardNextStart(nativeThreadId, context);
+                }
                 const stopped =
                   context.stopRequested === true ||
                   context.stoppedStart === true ||
@@ -9619,6 +9636,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           const stopped = stoppedStarts.get(nativeThreadId);
           if (stopped !== undefined) {
             stopped.lost = true;
+            stopped.turnId = context.nativeTurnId;
             return;
           }
           const handled = yield* Deferred.make<void, CodexAppServerRetiredError>();
@@ -9626,10 +9644,12 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           stoppedStarts.set(nativeThreadId, {
             pendingTurn: {
               turnInput: context.input,
-              sentSecond: Math.floor(DateTime.toEpochMillis(context.startedAt) / 1000),
+              sentSecond:
+                context.sentSecond ?? Math.floor(DateTime.toEpochMillis(context.startedAt) / 1000),
             },
             handled,
             forget: Effect.void,
+            turnId: context.nativeTurnId,
             lost: true,
           });
         });
@@ -10277,6 +10297,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
             if (context === undefined) {
               return;
             }
+            context.codexEnded = true;
             const nativeStatus = mapCodexTurnStatus(payload.turn.status);
             const status =
               context.stoppedStart === true ||
@@ -10891,7 +10912,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           lostTurns.set(threadId, {
             from: stopped.pendingTurn.sentSecond ?? 0,
             before: Math.floor(DateTime.toEpochMillis(yield* DateTime.now) / 1000),
-            ids: new Set(),
+            ids: new Set(stopped.turnId === undefined ? [] : [stopped.turnId]),
           });
         });
         // Codex answers a thread's requests in order, so a turn a stopped turn/start began is
