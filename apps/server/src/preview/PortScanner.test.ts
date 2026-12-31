@@ -1118,6 +1118,83 @@ effectIt.effect.each(
   },
 );
 
+effectIt.effect.each([
+  // Opened but not read: this user's process, which can be an agent's.
+  { row: "4500\t?", failed: true },
+  // Not listed: another user's process, which cannot be opened.
+  { row: "", failed: false },
+] as const)(
+  "takes a Windows listener it could open but not read for a failed scan: $failed",
+  ({ row, failed }) => {
+    const layer = layerScanner.pipe(
+      Layer.provide(
+        Layer.mergeAll(
+          layerNoProc,
+          Layer.succeed(ProcessRunner.ProcessRunner, {
+            run: (input) =>
+              Effect.succeed(
+                processOutput(
+                  input.command === "netstat.exe"
+                    ? "  TCP    127.0.0.1:4500  0.0.0.0:0  LISTENING  4500\r\n"
+                    : row,
+                ),
+              ),
+          }),
+          Layer.succeed(HostProcess.Platform, "win32"),
+          Layer.succeed(HostProcess.Environment, {}),
+          FetchHttpClient.layer,
+        ),
+      ),
+    );
+
+    return Effect.gen(function* () {
+      const scanner = yield* PortScanner.PortDiscovery;
+      const threads = new Set([ThreadId.make("thread-agent")]);
+      expect(yield* scanner.hasAgentServerForThreads(threads, { whenScanFails: true })).toBe(
+        failed,
+      );
+    }).pipe(
+      Effect.provide(layer),
+      Effect.provideService(WindowsProcessEnvironment.NativeBinding, null),
+      Effect.provideService(WindowsTcpListeners.NativeBinding, null),
+    );
+  },
+);
+
+effectIt.effect.each([
+  { user: 1000, failed: true },
+  { user: 1001, failed: false },
+] as const)(
+  "takes a Linux listener of user 1000 nobody is seen to hold, asked by $user, for a failed scan: $failed",
+  ({ user, failed }) => {
+    const missing = FileSystem.makeNoop({});
+    const layer = layerProbeFailure(
+      () => lsofNotInstalled,
+      globalThis.fetch,
+      FileSystem.layerNoop({
+        readFileString: (path) => {
+          if (path === "/proc/net/tcp") {
+            return Effect.succeed(PROC_NET_TCP.split("\n").slice(0, 2).join("\n"));
+          }
+          if (path === "/proc/net/tcp6") return Effect.succeed(PROC_NET_TCP6.split("\n")[0]!);
+          return missing.readFileString(path);
+        },
+        // Its descriptors cannot be read, which looks like holding none.
+        readDirectory: (path) =>
+          path === "/proc" ? Effect.succeed(["4242"]) : missing.readDirectory(path),
+      }),
+    );
+
+    return Effect.gen(function* () {
+      const scanner = yield* PortScanner.PortDiscovery;
+      const threads = new Set([ThreadId.make("thread-agent")]);
+      expect(yield* scanner.hasAgentServerForThreads(threads, { whenScanFails: true })).toBe(
+        failed,
+      );
+    }).pipe(Effect.provide(layer), Effect.provideService(HostProcess.UserId, user));
+  },
+);
+
 effectIt.effect("stops only a job's own process group", () =>
   Effect.sync(() => {
     const serverPid = 100;

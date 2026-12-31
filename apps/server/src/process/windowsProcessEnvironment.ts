@@ -15,6 +15,7 @@ const NTDLL = "t3-peb-ntdll";
 const PROCESS_QUERY_INFORMATION_VM_READ = 0x0410;
 const PROCESS_BASIC_INFORMATION_BYTES = 48;
 const PROCESS_PARAMETERS_BYTES = 0x3f8;
+const STILL_ACTIVE = 259;
 const MAX_ENV_BYTES = 0x400000;
 
 // A single-executable server resolves packages on disk only through `require`.
@@ -49,6 +50,8 @@ export const readNativeWindowsProcessEnvironments = (
   loaded: typeof import("ffi-rs"),
   pids: ReadonlyArray<number>,
   variable: string,
+  // Collects processes that were opened, have not exited, and could not be read.
+  unreadable?: Set<number>,
 ): ReadonlyMap<number, WindowsProcessEnvironment> | null => {
   try {
     const { DataType, load } = loaded;
@@ -132,6 +135,17 @@ export const readNativeWindowsProcessEnvironments = (
         }
         processes.set(pid, { parentPid, value, commandLine: cmdBuf.toString("utf16le") });
       } finally {
+        if (unreadable !== undefined && !processes.has(pid)) {
+          const exitCode = Buffer.alloc(4);
+          const known = load({
+            library: KERNEL32,
+            funcName: "GetExitCodeProcess",
+            retType: DataType.I32,
+            paramsType: [DataType.BigInt, DataType.U8Array],
+            paramsValue: [handle, exitCode],
+          }) as number;
+          if (known === 0 || exitCode.readUInt32LE(0) === STILL_ACTIVE) unreadable.add(pid);
+        }
         load({
           library: KERNEL32,
           funcName: "CloseHandle",
@@ -159,6 +173,7 @@ using System.Text;
 public static class T3ProcessEnvironment {
   [DllImport("kernel32.dll")] static extern IntPtr OpenProcess(int access, bool inherit, int pid);
   [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
+  [DllImport("kernel32.dll")] static extern bool GetExitCodeProcess(IntPtr handle, out int code);
   [DllImport("kernel32.dll")] static extern bool ReadProcessMemory(IntPtr handle, IntPtr address, byte[] buffer, IntPtr size, out IntPtr read);
   [DllImport("ntdll.dll")] static extern int NtQueryInformationProcess(IntPtr handle, int infoClass, IntPtr[] info, int length, out int returned);
   static byte[] Read(IntPtr handle, IntPtr address, long size) {
@@ -172,6 +187,15 @@ public static class T3ProcessEnvironment {
     var handle = OpenProcess(0x0410, false, pid);
     if (handle == IntPtr.Zero) return null;
     try {
+      var row = Row(handle, pid, name);
+      if (row != null) return row;
+      int code;
+      return GetExitCodeProcess(handle, out code) && code != 259 ? null : pid + "\\t?";
+    } finally {
+      CloseHandle(handle);
+    }
+  }
+  static string Row(IntPtr handle, int pid, string name) {
       var info = new IntPtr[6];
       int returned;
       if (NtQueryInformationProcess(handle, 0, info, 48, out returned) != 0) return null;
@@ -189,9 +213,6 @@ public static class T3ProcessEnvironment {
         if (entry.StartsWith(name + "=", StringComparison.OrdinalIgnoreCase)) { value = entry.Substring(name.Length + 1); break; }
       }
       return pid + "\\t" + info[5].ToInt64() + "\\t" + (value == null ? "0\\t" : "1\\t" + Field(value)) + "\\t" + Field(Encoding.Unicode.GetString(commandLine));
-    } finally {
-      CloseHandle(handle);
-    }
   }
 }
 '@
@@ -206,10 +227,12 @@ const encodePowerShell = (source: string) => Buffer.from(source, "utf16le").toSt
 /** Reads `pid\tparent\thas\tvalue\tcommand line` rows. */
 const parseWindowsProcessEnvironments = (
   raw: string,
+  unreadable: Set<number> | undefined,
 ): ReadonlyMap<number, WindowsProcessEnvironment> => {
   const processes = new Map<number, WindowsProcessEnvironment>();
   for (const line of raw.split(/\r?\n/g)) {
     const [pid, parentPid, has, value, ...commandLine] = line.split("\t");
+    if (/^\d+$/.test(pid ?? "") && parentPid === "?") unreadable?.add(Number(pid));
     if (!/^\d+$/.test(pid ?? "") || !/^\d+$/.test(parentPid ?? "")) continue;
     processes.set(Number(pid), {
       parentPid: Number(parentPid),
@@ -227,6 +250,8 @@ export const queryWindowsProcessEnvironments = Effect.fn("windowsProcessEnvironm
     environment: NodeJS.ProcessEnv,
     pids: ReadonlyArray<number>,
     variable: string,
+    // Collects processes that were opened and could not be read.
+    unreadable?: Set<number>,
   ) {
     if (pids.length === 0) return new Map<number, WindowsProcessEnvironment>();
     const platform = yield* HostProcess.Platform;
@@ -235,7 +260,7 @@ export const queryWindowsProcessEnvironments = Effect.fn("windowsProcessEnvironm
       const binding = yield* NativeBinding;
       if (binding !== null) {
         const native = yield* Effect.sync(() =>
-          readNativeWindowsProcessEnvironments(binding, pids, variable),
+          readNativeWindowsProcessEnvironments(binding, pids, variable, unreadable),
         );
         if (native !== null) return native;
       }
@@ -256,6 +281,6 @@ export const queryWindowsProcessEnvironments = Effect.fn("windowsProcessEnvironm
     });
     return result.code !== null && result.code !== 0
       ? null
-      : parseWindowsProcessEnvironments(result.stdout);
+      : parseWindowsProcessEnvironments(result.stdout, unreadable);
   },
 );

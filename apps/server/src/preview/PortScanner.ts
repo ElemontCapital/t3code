@@ -416,8 +416,8 @@ const procLocalAddress = (hex: string): boolean => {
 
 const parseProcNetTcp = (
   raw: string,
-): ReadonlyArray<{ readonly port: number; readonly inode: string }> => {
-  const listeners: Array<{ port: number; inode: string }> = [];
+): ReadonlyArray<{ readonly port: number; readonly inode: string; readonly uid: number }> => {
+  const listeners: Array<{ port: number; inode: string; uid: number }> = [];
   for (const line of raw.split("\n").slice(1)) {
     const fields = line.trim().split(/\s+/);
     const [address, portHex] = fields[1]?.split(":") ?? [];
@@ -426,7 +426,7 @@ const parseProcNetTcp = (
     const port = Number.parseInt(portHex, 16);
     const inode = fields[9];
     if (!Number.isInteger(port) || port <= 0 || port >= 65536 || !inode) continue;
-    listeners.push({ port, inode });
+    listeners.push({ port, inode, uid: Number(fields[7]) });
   }
   return listeners;
 };
@@ -966,12 +966,20 @@ export const make = Effect.gen(function* PortDiscoveryMake() {
       }
       return mcpServers;
     });
+    // This user's processes that could be opened but not read, so any can be an agent's.
+    const unreadableWindows = new Set<number>();
     const readWindowsListeners = WindowsProcessEnvironment.queryWindowsProcessEnvironments(
       processRunner,
       hostEnvironment,
       unread,
       AGENT_THREAD_ENV,
+      unreadableWindows,
     ).pipe(
+      Effect.tap(() =>
+        Effect.sync(() => {
+          if (unreadableWindows.size > 0) failedProbes += 1;
+        }),
+      ),
       Effect.flatMap((processes) =>
         processes === null
           ? Effect.succeed(null)
@@ -1170,6 +1178,12 @@ export const make = Effect.gen(function* PortDiscoveryMake() {
     }
     yield* Ref.set(socketOwnersRef, owners);
     yield* Ref.set(socketOwnerMissesRef, misses);
+    // Another user's process cannot be read, and is no agent's. A socket of this user that no
+    // process was seen to hold can be one.
+    const userId = yield* HostProcess.UserId;
+    if (listeners.some(({ inode, uid }) => uid === userId && !owners.has(inode))) {
+      failedProbes += 1;
+    }
     const serverOwners = yield* resolveOwners([
       ...new Set([...owners.values()].map(({ pid }) => pid)),
     ]);
