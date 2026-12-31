@@ -3210,27 +3210,36 @@ describe("CodexAdapter session lifecycle & initialize", () => {
             Predicate.isTagged(failure.cause, "CodexAppServerRetiredError"),
         );
         assert.isFalse(controller.requests().some(({ method }) => method === "thread/resume"));
-        if (how === "crashes") yield* Scope.close(session, Exit.void);
+        if (how !== "closes") yield* Scope.close(session, Exit.void);
       }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
   );
 
   it.effect.each([
-    { how: "closes", during: "config/read" },
-    { how: "crashes", during: "config/read" },
-    { how: "closes", during: "thread/unsubscribe" },
+    { what: "a message", how: "closes", during: "config/read" },
+    { what: "a message", how: "crashes", during: "config/read" },
+    { what: "a message", how: "closes", during: "thread/unsubscribe" },
+    { what: "a message", how: "crashes", during: "thread/unsubscribe" },
+    { what: "a message", how: "crashes", during: "thread/resume" },
+    { what: "a message", how: "disconnects", during: "thread/resume" },
+    { what: "a wake", how: "closes", during: "thread/goal/get" },
+    { what: "a wake", how: "crashes", during: "thread/goal/get" },
+    { what: "/goal pause", how: "closes", during: "thread/goal/get" },
+    { what: "/goal pause", how: "crashes", during: "thread/goal/get" },
   ] as const)(
-    "says a message was not sent when the session $how during the $during before it",
-    ({ how, during }) =>
+    "says $what was not sent when the session $how during the $during before it",
+    ({ what, how, during }) =>
       Effect.gen(function* () {
         const reached = yield* Deferred.make<void>();
         const failed = yield* Deferred.make<never, CodexError.CodexAppServerError>();
         let hold = false;
         let offers = 0;
         const session = yield* Scope.make();
-        const { thread, controller } = yield* openCodexHarness({
-          scenario: `message-${how}-${during.replace("/", "-")}`,
+        const { harness, thread, controller } = yield* openCodexHarness({
+          scenario: `${what}-${how}-${during}`.replaceAll(/\W+/gu, "-"),
           // Changing it makes the next turn start reload the thread.
-          backgroundCompaction: Effect.sync(() => hold && during === "thread/unsubscribe"),
+          backgroundCompaction: Effect.sync(
+            () => hold && (during === "thread/unsubscribe" || during === "thread/resume"),
+          ),
           client: {
             onRequest: (method, _params, _ctrl, fallback) =>
               hold && method === during
@@ -3238,24 +3247,70 @@ describe("CodexAdapter session lifecycle & initialize", () => {
                 : fallback(),
           },
         }).pipe(Scope.provide(session));
+        const first = yield* thread.turn("First");
+        const started = controller
+          .requests()
+          .filter(({ method }) => method === "turn/start").length;
         hold = true;
-        const starting = yield* thread
-          .startTurn("Hello", { onPromptOffer: Effect.sync(() => void (offers += 1)) })
+        const starting = yield* harness.session
+          .startTurn({
+            ...first.turn.input,
+            message: {
+              ...first.turn.input.message,
+              messageId: MessageId.make("message-second"),
+              text: what === "/goal pause" ? what : "Hello",
+            },
+            runId: RunId.make("run-second"),
+            attemptId: RunAttemptId.make("attempt-second"),
+            rootNodeId: NodeId.make("node-second"),
+            runOrdinal: 2,
+            providerTurnOrdinal: 2,
+            providerThread: {
+              ...thread.currentProviderThread(),
+              ...(what === "a wake"
+                ? {
+                    goal: {
+                      objective: "Ship it",
+                      status: "paused" as const,
+                      tokensUsed: 10,
+                      tokenBudget: null,
+                      timeUsedSeconds: 3,
+                      resumeOnWake: true as const,
+                    },
+                  }
+                : {}),
+            },
+            onPromptOffer: Effect.sync(() => void (offers += 1)),
+          })
           .pipe(Effect.flip, Effect.forkChild({ startImmediately: true }));
         yield* Deferred.await(reached);
         if (how === "closes") yield* Scope.close(session, Exit.void);
         else {
-          const exited = new CodexError.CodexAppServerProcessExitedError({ code: 17, pid: 52 });
-          yield* controller.crash(exited);
-          yield* Deferred.fail(failed, exited);
+          const ended =
+            how === "crashes"
+              ? new CodexError.CodexAppServerProcessExitedError({ code: 17, pid: 52 })
+              : new CodexError.CodexAppServerInputStreamEndedError({});
+          yield* controller.crash(ended);
+          yield* Deferred.fail(failed, ended);
         }
-        yield* TestClock.adjust("121 seconds");
-        assert.match(
-          makeProviderFailure({ cause: yield* Fiber.join(starting) }).message,
-          /^Your message was not sent\. Codex app-server .+ Send it again\.$/,
-        );
+        const failure = makeProviderFailure({ cause: yield* Fiber.join(starting) });
+        if (how === "crashes") {
+          assert.equal(
+            failure.message,
+            "Your message was not sent: the provider process exited with code 17. Check the server logs for the provider's output, then send it again.",
+          );
+          assert.equal(failure.code, "process_exited");
+        } else {
+          assert.match(
+            failure.message,
+            /^Your message was not sent\. Codex app-server .+ Send it again\.$/,
+          );
+        }
         assert.equal(offers, 0);
-        assert.isFalse(controller.requests().some(({ method }) => method === "turn/start"));
+        assert.lengthOf(
+          controller.requests().filter(({ method }) => method === "turn/start"),
+          started,
+        );
         if (how === "crashes") yield* Scope.close(session, Exit.void);
       }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
   );
