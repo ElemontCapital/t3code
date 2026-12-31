@@ -4361,6 +4361,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           readonly nativeTurnId: string;
           readonly startedAt: DateTime.Utc;
           readonly waitForNativeStart?: boolean;
+          readonly unloadSent?: boolean;
         }) {
           const existing = (yield* Ref.get(activeTurns)).get(input.nativeTurnId);
           if (existing !== undefined) {
@@ -4440,6 +4441,12 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               updated.delete(nativeThreadId);
               return updated;
             });
+            // turn/started registers a turn without waiting; that one T3 was told of.
+            if (input.unloadSent && input.waitForNativeStart) {
+              yield* endUnheardTurn(nativeThreadId, context).pipe(
+                Effect.forkIn(scope, { startImmediately: true }),
+              );
+            }
           }
           if (continuation !== undefined && nativeThreadId != null) {
             turnContinuations.delete(nativeThreadId);
@@ -9455,6 +9462,35 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           );
         });
 
+        // Codex queues an unload's unsubscribe behind an unanswered turn/start, so T3 can miss
+        // every later report of a turn not yet announced. An interrupt that names no turn stops
+        // it, queued or running, and T3 ends it itself.
+        const endUnheardTurn = (nativeThreadId: string, context: ActiveCodexTurnContext) =>
+          interruptNativeTurn(nativeThreadId, "").pipe(
+            withAppServerDeadline(
+              "turn/interrupt",
+              nativeThreadId,
+              markRequestAbandoned(nativeThreadId, "turn/interrupt"),
+            ),
+            Effect.catch((cause) =>
+              Effect.logWarning("orchestration-v2.codex-unloaded-turn-interrupt-failed", {
+                nativeThreadId,
+                nativeTurnId: context.nativeTurnId,
+                cause,
+              }),
+            ),
+            Effect.andThen(DateTime.now),
+            Effect.flatMap((completedAt) =>
+              finalizeCodexTurn({
+                context,
+                nativeTurnId: context.nativeTurnId,
+                status: "interrupted",
+                completedAt,
+              }),
+            ),
+            Effect.andThen(endOrphanTurn(nativeThreadId, context.nativeTurnId)),
+          );
+
         const finalizeCodexTurn = (input: {
           readonly context: ActiveCodexTurnContext;
           readonly nativeTurnId: string;
@@ -10903,8 +10939,8 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                 (continuation === undefined
                   ? answer
                   : Effect.raceFirst(answer, Deferred.await(continuation.unloaded)).pipe(
-                      // An unloaded thread runs no turn, so its request is dropped. Not inside the
-                      // race, which the interrupted request would win.
+                      // Its request is dropped with the unload. Not inside the race, which the
+                      // interrupted request would win.
                       Effect.tapError(() =>
                         Deferred.isDoneUnsafe(continuation.unloaded)
                           ? Fiber.interrupt(request)
@@ -12054,6 +12090,17 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                 (yield* Ref.get(pendingRootTurns)).get(nativeThreadId),
               ]) {
                 if (pending !== undefined) pending.unloadSent = true;
+              }
+              for (const context of (yield* Ref.get(activeTurns)).values()) {
+                if (
+                  context.providerThread.id === unloadInput.providerThread.id &&
+                  context.nativeStartReady !== undefined &&
+                  !(yield* Deferred.isDone(context.nativeStartReady))
+                ) {
+                  yield* endUnheardTurn(nativeThreadId, context).pipe(
+                    Effect.forkIn(scope, { startImmediately: true }),
+                  );
+                }
               }
               sessionApprovals.delete(nativeThreadId);
               // Another writer can take an unloaded thread, so its goal is no longer T3's to pause.

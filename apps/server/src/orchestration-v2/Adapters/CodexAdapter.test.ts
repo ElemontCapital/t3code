@@ -3908,6 +3908,7 @@ describe("CodexAdapter session lifecycle & initialize", () => {
   it.effect.each([
     "it was stopped",
     "it was stopped, before the limit",
+    "it was stopped, and the unload finishes",
     "it failed at the limit",
   ] as const)("ends a turn that starts after an unload was sent, when %s", (how) =>
     Effect.gen(function* () {
@@ -3967,11 +3968,75 @@ describe("CodexAdapter session lifecycle & initialize", () => {
         providerThread: thread.currentProviderThread(),
       }).pipe(Effect.exit, Effect.forkChild({ startImmediately: true }));
       // The session manager gives an unload 10 seconds.
-      yield* TestClock.adjust("10 seconds");
-      yield* Fiber.interrupt(unload);
+      if (how !== "it was stopped, and the unload finishes") {
+        yield* TestClock.adjust("10 seconds");
+        yield* Fiber.interrupt(unload);
+      }
       yield* Deferred.succeed(answer, undefined);
       yield* TestClock.adjust("10 seconds");
       assert.include(interrupts, "");
+    }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
+  );
+
+  it.effect.each([
+    "its caller still waits, and the unload times out",
+    "its caller still waits, and the unload finishes",
+    "it was answered just before the unload",
+  ] as const)("ends an unannounced turn of an unloaded thread when %s", (how) =>
+    Effect.gen(function* () {
+      const answer = yield* Deferred.make<void>();
+      const interrupts: Array<string> = [];
+      const { harness, thread } = yield* openCodexHarness({
+        scenario: `unannounced-unload-${how.replaceAll(/[ ,]+/g, "-")}`,
+        client: {
+          onRequest: (method, params, _ctrl, fallback) => {
+            const { turnId } = params as { readonly turnId?: string };
+            if (method === "turn/start") {
+              return Deferred.await(answer).pipe(
+                Effect.as({
+                  turn: {
+                    id: "unannounced-turn",
+                    items: [],
+                    itemsView: "notLoaded",
+                    status: "inProgress",
+                    error: null,
+                    startedAt: null,
+                    completedAt: null,
+                    durationMs: null,
+                  },
+                }),
+              );
+            }
+            if (method === "thread/unsubscribe") {
+              return Deferred.await(answer).pipe(Effect.andThen(fallback()));
+            }
+            if (method === "turn/interrupt") {
+              interrupts.push(turnId!);
+              return Effect.succeed({});
+            }
+            return fallback();
+          },
+        },
+      });
+      if (how === "it was answered just before the unload") {
+        yield* Deferred.succeed(answer, undefined);
+      }
+      const starting = yield* thread
+        .startTurn("Run a command.")
+        .pipe(Effect.forkChild({ startImmediately: true }));
+      yield* TestClock.adjust("1 second");
+      const unload = yield* harness.session.unloadThread!({
+        providerThread: thread.currentProviderThread(),
+      }).pipe(Effect.exit, Effect.forkChild({ startImmediately: true }));
+      if (how === "its caller still waits, and the unload times out") {
+        yield* TestClock.adjust("10 seconds");
+        yield* Fiber.interrupt(unload);
+      }
+      yield* Deferred.succeed(answer, undefined);
+      yield* TestClock.adjust("10 seconds");
+      assert.include(interrupts, "");
+      const turn = yield* Fiber.join(starting);
+      assert.equal((yield* turn.awaitTerminal()).status, "interrupted");
     }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
   );
 
@@ -8953,6 +9018,7 @@ describe("CodexAdapter retries, failure classification, reasoning & media", () =
     { mode: "stop-starting", maxRetries: 2, outcome: "interrupted" },
     { mode: "stop-rejected", maxRetries: 2, outcome: "interrupted" },
     { mode: "stop-unloaded", maxRetries: 2, outcome: "interrupted" },
+    { mode: "stop-unload-queued", maxRetries: 2, outcome: "interrupted" },
     { mode: "capacity-then-late", maxRetries: 2, outcome: "completed" },
     { mode: "goal-progress", maxRetries: 2, outcome: "completed" },
     { mode: "first-in-goal", maxRetries: 2, outcome: "completed" },
@@ -8967,6 +9033,8 @@ describe("CodexAdapter retries, failure classification, reasoning & media", () =
         const progress =
           err === lateInterruptError && maxRetries === 2 && mode !== "capacity-then-late";
         const preparing = yield* Deferred.make<void>();
+        const answer = yield* Deferred.make<void>();
+        const unheardInterrupts: Array<string> = [];
         const { harness, thread, controller } = yield* openCodexHarness({
           scenario: `retry-${mode}`,
           client: {
@@ -8992,6 +9060,34 @@ describe("CodexAdapter retries, failure classification, reasoning & media", () =
               if (mode === "stop-unloaded" && attempts === 2 && method === "turn/start") {
                 attempts++;
                 return Deferred.succeed(preparing, undefined).pipe(Effect.andThen(Effect.never));
+              }
+              // Codex queues the unsubscribe behind the retry's unanswered start.
+              if (mode === "stop-unload-queued") {
+                if (attempts === 2 && method === "turn/start") {
+                  attempts++;
+                  return Deferred.succeed(preparing, undefined).pipe(
+                    Effect.andThen(Deferred.await(answer)),
+                    Effect.as({
+                      turn: {
+                        id: "unannounced-retry",
+                        items: [],
+                        itemsView: "notLoaded",
+                        status: "inProgress",
+                        error: null,
+                        startedAt: null,
+                        completedAt: null,
+                        durationMs: null,
+                      },
+                    }),
+                  );
+                }
+                if (method === "thread/unsubscribe") {
+                  return Deferred.await(answer).pipe(Effect.andThen(fallback()));
+                }
+                if (method === "turn/interrupt") {
+                  unheardInterrupts.push((params as { readonly turnId: string }).turnId);
+                  return Effect.succeed({});
+                }
               }
               if (mode === "stop-rejected" && attempts === 2 && method === "turn/start") {
                 return Deferred.succeed(preparing, undefined).pipe(
@@ -9148,6 +9244,19 @@ describe("CodexAdapter retries, failure classification, reasoning & media", () =
             const next = yield* thread.startTurn("Next.");
             assert.equal((yield* next.awaitTerminal()).status, "completed");
             assert.equal((yield* turn.awaitTerminal()).status, "interrupted");
+            return;
+          }
+          if (mode === "stop-unload-queued") {
+            const unload = yield* harness.session.unloadThread!({
+              providerThread: thread.currentProviderThread(),
+            }).pipe(Effect.exit, Effect.forkScoped);
+            yield* TestClock.adjust("10 seconds");
+            yield* Fiber.interrupt(unload);
+            yield* Deferred.succeed(answer, undefined);
+            yield* TestClock.adjust("10 seconds");
+            assert.include(unheardInterrupts, "");
+            assert.equal((yield* turn.awaitTerminal()).status, "interrupted");
+            yield* Fiber.join(stop);
             return;
           }
           if (mode === "stop-starting") {
