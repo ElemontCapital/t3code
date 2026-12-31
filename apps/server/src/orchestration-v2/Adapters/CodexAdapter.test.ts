@@ -2152,7 +2152,7 @@ describe("CodexAdapter session lifecycle & initialize", () => {
       const exit = yield* Fiber.join(queued);
       assert.include(
         Exit.isFailure(exit) ? Cause.pretty(exit.cause) : "",
-        "CodexAppServerRetiredError",
+        "CodexAppServerClosedError",
       );
     }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
   );
@@ -3024,7 +3024,12 @@ describe("CodexAdapter session lifecycle & initialize", () => {
       yield* Deferred.await(sent);
       yield* Scope.close(session, Exit.void);
       const exit = yield* Fiber.join(resuming);
-      assert.isTrue(Exit.isFailure(exit) && !Cause.hasInterruptsOnly(exit.cause));
+      // Codex may have loaded the thread, so this must not read as a resume that failed.
+      const failure = Exit.isFailure(exit) ? Cause.squash(exit.cause) : undefined;
+      assert.isTrue(
+        Predicate.hasProperty(failure, "cause") &&
+          Predicate.isTagged(failure.cause, "CodexAppServerClosedError"),
+      );
     }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
   );
 
@@ -3105,7 +3110,7 @@ describe("CodexAdapter session lifecycle & initialize", () => {
       const exit = yield* Fiber.join(queued);
       assert.include(
         Exit.isFailure(exit) ? Cause.pretty(exit.cause) : "",
-        "CodexAppServerRetiredError",
+        "CodexAppServerClosedError",
       );
     }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
   );

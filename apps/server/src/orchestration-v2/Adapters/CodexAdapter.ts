@@ -720,7 +720,16 @@ class CodexTurnNotStartedError extends Schema.TaggedError<CodexTurnNotStartedErr
   }
 }
 
-const isCodexAppServerRetiredError = Schema.is(CodexAppServerRetiredError);
+// The session closed while Codex still had the request, so its outcome is unknown.
+class CodexAppServerClosedError extends Schema.TaggedError<CodexAppServerClosedError>()(
+  "CodexAppServerClosedError",
+  {},
+) {
+  override get message() {
+    return "Codex app-server closed before it answered.";
+  }
+}
+const isCodexAppServerClosedError = Schema.is(CodexAppServerClosedError);
 
 function codexMcpAppResourceUri(item: CodexDynamicToolItem): string | undefined {
   if (item.type !== "mcpToolCall") return undefined;
@@ -1781,7 +1790,7 @@ function startedRootTurn(
 interface CodexStoppedStart {
   readonly pendingTurn: PendingCodexTurn;
   // Completes once Codex's answer is dealt with. Fails if the session closes first.
-  readonly handled: Deferred.Deferred<void, CodexAppServerRetiredError>;
+  readonly handled: Deferred.Deferred<void, CodexAppServerClosedError>;
   // Stops watching the request, once Codex has unloaded its thread and so is past it.
   readonly forget: Effect.Effect<void>;
   // turn/started named the turn first, and it was ended then.
@@ -3248,7 +3257,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           use: (
             answer: Effect.Effect<
               A,
-              E | CodexAppServerUnresponsiveError | CodexAppServerRetiredError
+              E | CodexAppServerUnresponsiveError | CodexAppServerClosedError
             >,
             request: Fiber.Fiber<A, E | CodexAppServerUnresponsiveError>,
           ) => Effect.Effect<B, E2, R2>,
@@ -3291,10 +3300,10 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                             exit,
                           ): Effect.Effect<
                             A,
-                            E | CodexAppServerUnresponsiveError | CodexAppServerRetiredError
+                            E | CodexAppServerUnresponsiveError | CodexAppServerClosedError
                           > =>
                             Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)
-                              ? Effect.fail(new CodexAppServerRetiredError())
+                              ? Effect.fail(new CodexAppServerClosedError())
                               : exit,
                         ),
                         Effect.raceFirst(Deferred.await(expired)),
@@ -3726,7 +3735,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
         const abandonedRequests = new Map<
           string,
           Map<
-            Deferred.Deferred<void, CodexAppServerRetiredError>,
+            Deferred.Deferred<void, CodexAppServerClosedError>,
             { readonly method: string; readonly forget: Effect.Effect<void> }
           >
         >();
@@ -3734,7 +3743,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           (nativeThreadId: string, method: string) =>
           <A, E>(request: Fiber.Fiber<A, E>) =>
             Effect.gen(function* () {
-              const answered = yield* Deferred.make<void, CodexAppServerRetiredError>();
+              const answered = yield* Deferred.make<void, CodexAppServerClosedError>();
               const held = abandonedRequests.get(nativeThreadId) ?? new Map();
               abandonedRequests.set(
                 nativeThreadId,
@@ -3755,7 +3764,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                         Cause.hasInterruptsOnly(observed.value.cause));
                     return Effect.asVoid(
                       closed
-                        ? Deferred.fail(answered, new CodexAppServerRetiredError())
+                        ? Deferred.fail(answered, new CodexAppServerClosedError())
                         : Deferred.succeed(answered, undefined),
                     );
                   }),
@@ -3985,12 +3994,12 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               stoppedStarts.get(threadId)?.handled,
               ...(abandonedRequests.get(threadId)?.keys() ?? []),
             ].filter(
-              (answered): answered is Deferred.Deferred<void, CodexAppServerRetiredError> =>
+              (answered): answered is Deferred.Deferred<void, CodexAppServerClosedError> =>
                 answered !== undefined && !Deferred.isDoneUnsafe(answered),
             );
           const settle = (
-            waiting: ReadonlyArray<Deferred.Deferred<void, CodexAppServerRetiredError>>,
-          ): Effect.Effect<void, CodexAppServerRetiredError> =>
+            waiting: ReadonlyArray<Deferred.Deferred<void, CodexAppServerClosedError>>,
+          ): Effect.Effect<void, CodexAppServerClosedError> =>
             Effect.forEach(waiting, (answered) => Deferred.await(answered), {
               discard: true,
             }).pipe(
@@ -4036,7 +4045,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
             }
             yield* answers;
           }
-          yield* rejectIfRetired;
+          if (retired) return yield* new CodexAppServerClosedError();
         });
         // Waits until Codex has answered every request queued ahead on the thread. It runs them in
         // order, so sending sooner gains nothing, and a lost answer would then hide whether what
@@ -9684,7 +9693,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
             stopped.turnId = context.nativeTurnId;
             return;
           }
-          const handled = yield* Deferred.make<void, CodexAppServerRetiredError>();
+          const handled = yield* Deferred.make<void, CodexAppServerClosedError>();
           yield* Deferred.succeed(handled, undefined);
           stoppedStarts.set(nativeThreadId, {
             pendingTurn: {
@@ -10815,7 +10824,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           const stopped: CodexStoppedStart = {
             pendingTurn,
             forget: Fiber.interrupt(request),
-            handled: yield* Deferred.make<void, CodexAppServerRetiredError>(),
+            handled: yield* Deferred.make<void, CodexAppServerClosedError>(),
           };
           stoppedStarts.set(threadId, stopped);
           let closed = false;
@@ -10858,7 +10867,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           const answered = Fiber.join(request).pipe(
             Effect.tapError((error) =>
               Effect.sync(() => {
-                closed = isCodexAppServerRetiredError(error);
+                closed = isCodexAppServerClosedError(error);
               }),
             ),
             Effect.matchEffect({
@@ -10895,7 +10904,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                 // A closing session ends the wait without an answer.
                 return Effect.asVoid(
                   closed || (Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause))
-                    ? Deferred.fail(stopped.handled, new CodexAppServerRetiredError())
+                    ? Deferred.fail(stopped.handled, new CodexAppServerClosedError())
                     : Deferred.succeed(stopped.handled, undefined),
                 );
               }),

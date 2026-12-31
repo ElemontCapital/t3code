@@ -176,6 +176,7 @@ function curatedCauseMessages(cause: unknown): {
         case "CopilotSdkError":
         case "CodexGoalObjectiveTooLongError":
         case "CodexAppServerUnresponsiveError":
+        case "CodexAppServerClosedError":
         case "CodexAppServerRetiredError":
         case "CodexTurnNotStartedError":
         case "ProviderSetupError":

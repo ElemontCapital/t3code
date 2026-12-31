@@ -457,6 +457,45 @@ describe("Regressions: Provider turn startup", () => {
     );
   });
 
+  it.effect.each(["CodexAppServerClosedError", "CodexAppServerUnresponsiveError"] as const)(
+    "keeps a native conversation whose resume was never answered: %s",
+    (tag) => {
+      const thread = Thread.ref("native-unanswered");
+      return scripted(
+        Story.when(Thread.create(thread)),
+        Story.when(Thread.send(thread, "Establish conversation")),
+        Story.call(Provider.openSession, { threadId: thread }),
+        Story.succeed(Provider.openSession),
+        Story.turnStarts(thread, "Establish conversation"),
+        Story.emit(Provider.turnCompleted(thread)),
+        Story.emit(Provider.streamEnded(thread)),
+
+        Story.when(Thread.send(thread, "Continue here")),
+        Story.call(Provider.openSession, { threadId: thread }),
+        Story.succeed(Provider.openSession),
+        Story.call(Provider.resumeThread, { threadId: thread }),
+        Story.fail(
+          Provider.resumeThread,
+          ({ driver, providerThreadId }) =>
+            new ProviderAdapter.ProviderAdapterResumeThreadError({
+              driver,
+              providerThreadId,
+              providerSessionId: ProviderSessionId.make("unanswered"),
+              cause: { _tag: tag, message: "No answer." },
+            }),
+        ),
+        Story.runs(thread, ["completed", "failed"]),
+        Story.projection(thread, ({ contextHandoffs, providerThreads }) => {
+          assert.deepEqual(
+            providerThreads.map((item) => item.nativeThreadRef?.nativeId),
+            [`native:codex:${thread}`],
+          );
+          assert.isEmpty(contextHandoffs);
+        }),
+      );
+    },
+  );
+
   it.effect("[PR #15784] drops stale startup work after stop", () => {
     const thread = Thread.ref("stale-start-stop");
     return scripted(
