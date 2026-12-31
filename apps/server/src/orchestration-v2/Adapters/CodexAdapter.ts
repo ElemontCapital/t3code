@@ -729,7 +729,13 @@ class CodexAppServerClosedError extends Schema.TaggedError<CodexAppServerClosedE
     return "Codex app-server closed before it answered.";
   }
 }
-const isCodexAppServerClosedError = Schema.is(CodexAppServerClosedError);
+// Codex got nothing, so context staged for the request can go with the next one.
+class CodexRequestNotSentError extends Schema.TaggedError<CodexRequestNotSentError>()(
+  "CodexRequestNotSentError",
+  { cause: Schema.Defect() },
+) {}
+const beforeSending = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+  Effect.mapError(effect, (cause) => new CodexRequestNotSentError({ cause }));
 
 function codexMcpAppResourceUri(item: CodexDynamicToolItem): string | undefined {
   if (item.type !== "mcpToolCall") return undefined;
@@ -3974,6 +3980,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           threadId: nativeThreadId,
           appThreadId: appThreadByNativeThread.get(nativeThreadId) ?? null,
         });
+        const sessionEnded = () => retired || scope.state._tag === "Closed";
         // Codex queues a thread's requests, so one nobody waits for holds back the next. Wait for it
         // here instead, before anything is sent, so the next one can still fail on its own.
         const awaitThreadQueue = Effect.fnUntraced(function* (threadId: string) {
@@ -4045,7 +4052,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
             }
             yield* answers;
           }
-          if (retired) return yield* new CodexAppServerClosedError();
+          if (sessionEnded()) return yield* new CodexAppServerClosedError();
         });
         // Waits until Codex has answered every request queued ahead on the thread. It runs them in
         // order, so sending sooner gains nothing, and a lost answer would then hide whether what
@@ -4072,6 +4079,8 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
             Effect.ensuring(Fiber.interrupt(stall)),
             Effect.ensuring(marker.end),
           );
+          // Closing the session also ends the requests ahead, and nothing answers one sent now.
+          if (sessionEnded()) return yield* new CodexAppServerClosedError();
         });
         const unarchiveNativeThread = (threadId: string) =>
           awaitThreadQueue(threadId).pipe(
@@ -10827,7 +10836,6 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
             handled: yield* Deferred.make<void, CodexAppServerClosedError>(),
           };
           stoppedStarts.set(threadId, stopped);
-          let closed = false;
           // Codex queues an unsubscribe behind the start, and it can beat the turn's turn/started,
           // which the turn's own Stop would then wait for in vain. An interrupt that names no
           // turn needs neither.
@@ -10865,11 +10873,6 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
             if (ended) stopped.claimed = true;
           });
           const answered = Fiber.join(request).pipe(
-            Effect.tapError((error) =>
-              Effect.sync(() => {
-                closed = isCodexAppServerClosedError(error);
-              }),
-            ),
             Effect.matchEffect({
               onSuccess: ({ turn }) => {
                 if (stopped.claimed) return Effect.void;
@@ -10903,7 +10906,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                 }
                 // A closing session ends the wait without an answer.
                 return Effect.asVoid(
-                  closed || (Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause))
+                  Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)
                     ? Deferred.fail(stopped.handled, new CodexAppServerClosedError())
                     : Deferred.succeed(stopped.handled, undefined),
                 );
@@ -11078,7 +11081,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           ) {
             const threadId = yield* getNativeThreadId(turnInput.providerThread);
             const unloads = unloadsAtStart.get(turnInput) ?? unloadsOf(threadId);
-            yield* awaitStoppedStart(threadId).pipe((effect) =>
+            yield* awaitStoppedStart(threadId).pipe(beforeSending, (effect) =>
               withRetryDeadline(effect, threadId),
             );
             const { pendingTurn, turnStartParams, previousTurns } = yield* prepareNativeTurn(
@@ -11102,7 +11105,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               yield* refuseIfUnloaded(turnInput, threadId, unloads, CODEX_UNLOADED_BEFORE_START);
               const orphan = orphanTurns.get(threadId);
               if (orphan !== undefined) {
-                yield* awaitOrphanEnd(threadId, orphan).pipe((effect) =>
+                yield* awaitOrphanEnd(threadId, orphan).pipe(beforeSending, (effect) =>
                   withRetryDeadline(effect, threadId),
                 );
                 continue;
@@ -11112,7 +11115,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               if (activeGoal?.objective === restartObjective) {
                 // Meanwhile a turn can be lost, or a request Codex queues the start behind given up on.
                 if (abandonedRequests.has(threadId) || stoppedStarts.get(threadId)?.lost) {
-                  yield* awaitStoppedStart(threadId).pipe((effect) =>
+                  yield* awaitStoppedStart(threadId).pipe(beforeSending, (effect) =>
                     withRetryDeadline(effect, threadId),
                   );
                   continue;
@@ -11453,9 +11456,9 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               // Only a failed pause of a stopped goal leaves the load in place. The goal can
               // still be active, so this turn does not start, and the next one pauses again.
               if (restartLoads.get(threadId) === load) {
-                return yield* toProtocolError(
-                  "Codex did not pause the stopped goal; the new turn was not started.",
-                );
+                return yield* new CodexTurnNotStartedError({
+                  reason: "Codex did not pause the stopped goal; the new turn was not started.",
+                });
               }
             }
             return false;
@@ -12051,7 +12054,17 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           injectHistory: Effect.fn("CodexAdapter.injectHistory")(
             function* (input) {
               const threadId = yield* getNativeThreadId(input.providerThread);
-              yield* awaitThreadQueue(threadId);
+              const unloads = unloadsOf(threadId);
+              yield* awaitThreadQueue(threadId).pipe(
+                Effect.andThen(
+                  Effect.suspend(() =>
+                    unloadsOf(threadId) === unloads
+                      ? Effect.void
+                      : new CodexTurnNotStartedError({ reason: CODEX_UNLOADED_BEFORE_START }),
+                  ),
+                ),
+                beforeSending,
+              );
               return yield* client
                 .request("thread/inject_items", {
                   threadId,
@@ -12126,9 +12139,12 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
             return Effect.gen(function* () {
               yield* rejectIfRetired;
               noteUnloads(turnInput);
-              if (nativeThreadId != null) yield* awaitThreadQueue(nativeThreadId);
+              if (nativeThreadId != null) {
+                yield* awaitThreadQueue(nativeThreadId).pipe(beforeSending);
+              }
               const continuesRestartGoal =
-                nativeThreadId != null && (yield* continuesRestartLoad(turnInput, nativeThreadId));
+                nativeThreadId != null &&
+                (yield* continuesRestartLoad(turnInput, nativeThreadId).pipe(beforeSending));
               const projectedGoal = turnInput.providerThread.goal;
               if (
                 !continuation &&

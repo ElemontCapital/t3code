@@ -3004,6 +3004,88 @@ describe("CodexAdapter session lifecycle & initialize", () => {
       }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
   );
 
+  it.effect.each(["closes", "is unloaded", "waits too long"] as const)(
+    "reports history as unsent when its thread's queue %s first",
+    (how) =>
+      Effect.gen(function* () {
+        const busyThread = makeBusyThread();
+        const sent = yield* Deferred.make<void>();
+        const answer = yield* Deferred.make<void>();
+        const session = yield* Scope.make();
+        const { harness, thread, controller } = yield* openCodexHarness({
+          scenario: `unsent-history-${how.replaceAll(" ", "-")}`,
+          client: {
+            onTurnStart: busyThread.onTurnStart,
+            onRequest: (method, _params, _ctrl, fallback) =>
+              method === "thread/resume"
+                ? Deferred.succeed(sent, undefined).pipe(
+                    Effect.andThen(Deferred.await(answer)),
+                    Effect.andThen(fallback()),
+                  )
+                : fallback(),
+          },
+        }).pipe(Scope.provide(session));
+        yield* busyThread.start(harness);
+        const resuming = yield* thread.resume().pipe(Effect.forkChild({ startImmediately: true }));
+        yield* Deferred.await(sent);
+        yield* Fiber.interrupt(resuming);
+        const injecting = yield* harness.session.injectHistory!({
+          providerThread: thread.currentProviderThread(),
+          context: "Historical conversation",
+          messages: [],
+        }).pipe(Effect.flip, Effect.forkChild({ startImmediately: true }));
+        yield* TestClock.adjust("1 second");
+        if (how === "closes") yield* Scope.close(session, Exit.void);
+        else if (how === "waits too long") yield* passBusyTime(controller, 660);
+        else {
+          yield* harness.session.unloadThread!({
+            providerThread: thread.currentProviderThread(),
+          }).pipe(Effect.forkChild({ startImmediately: true }));
+          yield* Deferred.succeed(answer, undefined);
+          yield* TestClock.adjust("10 seconds");
+        }
+        const failure = yield* Fiber.join(injecting);
+        assert.isTrue(
+          Predicate.hasProperty(failure, "cause") &&
+            Predicate.isTagged(failure.cause, "CodexRequestNotSentError"),
+        );
+        assert.isFalse(
+          controller.requests().some(({ method }) => method === "thread/inject_items"),
+        );
+        if (how !== "closes") yield* Scope.close(session, Exit.void);
+      }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
+  );
+
+  it.effect("sends no tool call that waited behind a resume when the session closes", () =>
+    Effect.gen(function* () {
+      const sent = yield* Deferred.make<void>();
+      const session = yield* Scope.make();
+      const { harness, thread, controller } = yield* openCodexHarness({
+        scenario: "closed-before-tool-call",
+        client: {
+          onRequest: (method, _params, _ctrl, fallback) =>
+            method === "thread/resume"
+              ? Deferred.succeed(sent, undefined).pipe(Effect.andThen(Effect.never))
+              : fallback(),
+        },
+      }).pipe(Scope.provide(session));
+      yield* thread.resume().pipe(Effect.exit, Effect.forkChild({ startImmediately: true }));
+      yield* Deferred.await(sent);
+      const calling = yield* harness.session
+        .mcpApps!.callTool({
+          providerThread: thread.currentProviderThread(),
+          server: "docs",
+          tool: "search",
+          arguments: {},
+        })
+        .pipe(Effect.exit, Effect.forkChild({ startImmediately: true }));
+      yield* TestClock.adjust("1 second");
+      yield* Scope.close(session, Exit.void);
+      assert.isTrue(Exit.isFailure(yield* Fiber.join(calling)));
+      assert.isFalse(controller.requests().some(({ method }) => method === "mcpServer/tool/call"));
+    }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
+  );
+
   // Its caller was not cancelled, so it must see a failure.
   it.effect("fails a resume still waiting when the session closes", () =>
     Effect.gen(function* () {

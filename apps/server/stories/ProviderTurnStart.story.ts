@@ -496,6 +496,44 @@ describe("Regressions: Provider turn startup", () => {
     },
   );
 
+  it.effect("resumes the native conversation again after its session was retired first", () => {
+    const thread = Thread.ref("native-retired");
+    const open = [
+      Story.call(Provider.openSession, { threadId: thread }),
+      Story.succeed(Provider.openSession),
+    ];
+    return scripted(
+      Story.when(Thread.create(thread)),
+      Story.when(Thread.send(thread, "Establish conversation")),
+      open,
+      Story.turnStarts(thread, "Establish conversation"),
+      Story.emit(Provider.turnCompleted(thread)),
+      Story.emit(Provider.streamEnded(thread)),
+
+      Story.when(Thread.send(thread, "Continue here")),
+      open,
+      Story.call(Provider.resumeThread, { threadId: thread }),
+      Story.fail(
+        Provider.resumeThread,
+        ({ driver, providerThreadId }) =>
+          new ProviderAdapter.ProviderAdapterResumeThreadError({
+            driver,
+            providerThreadId,
+            providerSessionId: ProviderSessionId.make("retired"),
+            cause: { _tag: "CodexAppServerRetiredError", message: "Retired." },
+          }),
+      ),
+      Story.advance(retryDelays[0]!),
+      Story.call(Provider.resumeThread, {
+        threadId: thread,
+        nativeThreadId: `native:codex:${thread}`,
+      }),
+      Story.succeed(Provider.resumeThread),
+      Story.turnStarts(thread, "Continue here"),
+      Story.projection(thread, ({ contextHandoffs }) => assert.isEmpty(contextHandoffs)),
+    );
+  });
+
   it.effect("[PR #15784] drops stale startup work after stop", () => {
     const thread = Thread.ref("stale-start-stop");
     return scripted(

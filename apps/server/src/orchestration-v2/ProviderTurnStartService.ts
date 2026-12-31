@@ -322,6 +322,7 @@ const PROMPT_REFUSAL_TAGS = [
   "ClaudeAppendSystemPromptMissingValueError",
   "ClaudeSettingsLaunchArgError",
   "ClaudeMcpRegistrationTimeoutError",
+  "CodexRequestNotSentError",
 ] as const;
 
 const refusedBeforePrompt = (error: unknown): boolean =>
@@ -341,6 +342,11 @@ const OUTCOME_UNKNOWN_TAGS = [
 const outcomeUnknown = (error: unknown): boolean =>
   OUTCOME_UNKNOWN_TAGS.some((tag) => Predicate.isTagged(error, tag)) ||
   (Predicate.hasProperty(error, "cause") && outcomeUnknown(error.cause));
+
+// The session ended before the request was sent. The next one resumes the same native thread.
+const sessionRetired = (error: unknown): boolean =>
+  Predicate.isTagged(error, "CodexAppServerRetiredError") ||
+  (Predicate.hasProperty(error, "cause") && sessionRetired(error.cause));
 
 // An ACP agent that restarted under a loaded thread reloads its session when the turn starts, before
 // any prompt. A failed reload is a failed resume that surfaced after the run began.
@@ -2951,12 +2957,13 @@ export const layer: Layer.Layer<
         resumedRetryHandoff = undefined;
         if (!(yield* isCurrentAttemptInStatus("starting"))) return undefined;
         // Another client is still writing to the native thread, the provider may have resumed it
-        // without answering, or it is an import with nothing to carry over. A fresh session would
-        // split the conversation.
+        // without answering, its session ended first, or it is an import with nothing to carry
+        // over. A fresh session would split the conversation.
         if (
           resumed._tag === "Failure" &&
           (resumed.failure._tag === "ProviderAdapterThreadInUseError" ||
             requireExistingSession ||
+            sessionRetired(resumed.failure) ||
             outcomeUnknown(resumed.failure))
         ) {
           return yield* loadFromProvider(Effect.fail(resumed.failure));
@@ -3432,6 +3439,7 @@ export const layer: Layer.Layer<
                       providerThread: targetThread,
                       ...history,
                     }),
+                  injectionRefused: refusedBeforePrompt,
                 }),
             persist: (handoff) =>
               persistHandoff(handoff, unstoredHandoffIds.has(handoff.id)).pipe(

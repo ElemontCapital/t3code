@@ -828,6 +828,23 @@ describe("handoff delivery", () => {
       }),
   );
 
+  it.effect("keeps history for the next turn when its injection was never sent", () =>
+    Effect.gen(function* () {
+      const statuses: Array<string | undefined> = [];
+      const error = yield* deliverContextHandoffs({
+        handoffs: [handoff],
+        providerThread,
+        budget: 10_000,
+        alreadyDeliveredItemIds: new Set(),
+        inject: () => Effect.fail("not sent"),
+        injectionRefused: (failure) => failure === "not sent",
+        persist: (handoff) => Effect.sync(() => void statuses.push(handoff.delivery?.status)),
+      }).pipe(Effect.flip);
+      assert.equal(error, "not sent");
+      assert.deepEqual(statuses, ["pending", undefined]);
+    }),
+  );
+
   it.effect("does not redeliver after ambiguous injection failure", () =>
     Effect.gen(function* () {
       let durable = handoff;

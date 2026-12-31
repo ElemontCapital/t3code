@@ -64,6 +64,8 @@ export const deliverContextHandoffs = Effect.fn("orchestrationV2.deliverContextH
     readonly inject?: (
       history: ProviderAdapter.ProviderAdapterHistoricalContext,
     ) => Effect.Effect<boolean, InjectError>;
+    /** Whether a failed injection never reached the provider, so delivery is not in doubt. */
+    readonly injectionRefused?: (error: InjectError) => boolean;
     readonly persist: (handoff: OrchestrationV2ContextHandoff) => Effect.Effect<void, PersistError>;
   }) {
     const nativeThreadId = input.providerThread.nativeThreadRef?.nativeId ?? undefined;
@@ -169,10 +171,13 @@ export const deliverContextHandoffs = Effect.fn("orchestrationV2.deliverContextH
         return yield* new ContextHandoffDeliveryUncertainError();
       }
       yield* persist("pending");
-      const injected = yield* input.inject({
-        messages: selected.messages,
-        context: selected.context,
-      });
+      const injected = yield* input
+        .inject({ messages: selected.messages, context: selected.context })
+        .pipe(
+          Effect.tapError((error) =>
+            input.injectionRefused?.(error) === true ? unsent : Effect.void,
+          ),
+        );
       if (injected) {
         yield* persist("injected");
         return NOTHING_INLINE;
