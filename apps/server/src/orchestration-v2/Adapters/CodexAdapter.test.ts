@@ -3591,6 +3591,7 @@ describe("CodexAdapter session lifecycle & initialize", () => {
     "thread/compact/start",
     "thread/goal/get",
     "thread/goal/clear",
+    "thread/inject_items",
   ] as const)("holds the thread behind a %s its caller stops waiting for", (held) =>
     Effect.gen(function* () {
       const answer = yield* Deferred.make<void>();
@@ -3639,6 +3640,10 @@ describe("CodexAdapter session lifecycle & initialize", () => {
         "thread/compact/start": () => Effect.asVoid(thread.compact()),
         "thread/goal/get": () => Effect.asVoid(thread.startTurn("/goal")),
         "thread/goal/clear": () => Effect.asVoid(thread.startTurn("/goal clear")),
+        "thread/inject_items": () =>
+          Effect.asVoid(
+            harness.session.injectHistory!({ providerThread, context: "History", messages: [] }),
+          ),
       };
       const caller = yield* calls[held]().pipe(
         Effect.exit,
@@ -3671,6 +3676,7 @@ describe("CodexAdapter session lifecycle & initialize", () => {
     "thread/goal/set",
     "thread/read",
     "thread/fork",
+    "thread/inject_items",
   ] as const)("waits for a %s past the request limit", (held) =>
     Effect.gen(function* () {
       const answer = yield* Deferred.make<void>();
@@ -3716,6 +3722,14 @@ describe("CodexAdapter session lifecycle & initialize", () => {
         "thread/goal/set": () => Effect.asVoid(thread.startTurn("/goal resume")),
         "thread/read": () =>
           Effect.asVoid(harness.session.readThreadSnapshot({ providerThread: providerThread() })),
+        "thread/inject_items": () =>
+          Effect.asVoid(
+            harness.session.injectHistory!({
+              providerThread: providerThread(),
+              context: "History",
+              messages: [],
+            }),
+          ),
         "thread/fork": () =>
           Effect.asVoid(
             harness.session.forkThread({
@@ -3734,6 +3748,72 @@ describe("CodexAdapter session lifecycle & initialize", () => {
       yield* Deferred.succeed(answer, undefined);
       yield* TestClock.adjust("3 seconds");
       assert.isTrue(Exit.isSuccess(yield* Fiber.join(caller)));
+    }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
+  );
+
+  it.effect("interrupts an orphan goal turn whose pause Codex never answers", () =>
+    Effect.gen(function* () {
+      const interrupted = yield* Deferred.make<void>();
+      const { thread, controller, hasPendingBackgroundWork } = yield* openCodexHarness({
+        scenario: "goal-turn-pause-unanswered",
+        client: {
+          onRequest: (method, params, ctrl, fallback) => {
+            const p = params as { readonly threadId?: string };
+            if (method === "thread/resume") {
+              return ctrl
+                .schedule(
+                  Effect.gen(function* () {
+                    yield* ctrl.emitGoalUpdated({ threadId: p.threadId!, status: "active" });
+                    yield* ctrl.emitTurnStarted({ threadId: p.threadId!, turnId: "orphan-turn" });
+                  }),
+                )
+                .pipe(Effect.as({ thread: { id: p.threadId!, updatedAt: 1_782_622_450 } }));
+            }
+            if (method === "thread/goal/set") return Effect.never;
+            if (method === "turn/interrupt") {
+              return Deferred.succeed(interrupted, undefined).pipe(
+                Effect.andThen(
+                  ctrl.schedule(
+                    ctrl.completeTurn({
+                      threadId: p.threadId!,
+                      turnId: "orphan-turn",
+                      status: "interrupted",
+                    }),
+                  ),
+                ),
+                Effect.as({}),
+              );
+            }
+            return fallback();
+          },
+        },
+      });
+      yield* thread.resume();
+      yield* passBusyTime(controller, 660);
+      assert.isTrue(yield* Deferred.isDone(interrupted));
+      assert.isFalse(yield* hasPendingBackgroundWork);
+    }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
+  );
+
+  it.effect("restarts a silent app-server that leaves a history injection unanswered", () =>
+    Effect.gen(function* () {
+      const { harness, thread } = yield* openCodexHarness({
+        scenario: "silent-injection",
+        client: {
+          onRequest: (method, _params, _ctrl, fallback) =>
+            method === "thread/inject_items" || method === "thread/loaded/list"
+              ? Effect.never
+              : fallback(),
+        },
+      });
+      const exited = yield* watchExit(harness);
+      yield* harness.session.injectHistory!({
+        providerThread: thread.currentProviderThread(),
+        context: "History",
+        messages: [],
+      }).pipe(Effect.exit, Effect.forkChild({ startImmediately: true }));
+      yield* TestClock.adjust("3 minutes");
+      assert.isDefined(exited.pollUnsafe());
     }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
   );
 

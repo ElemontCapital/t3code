@@ -7645,7 +7645,8 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                           status: "paused",
                         })
                         .pipe(
-                          holdThreadQueue("thread/goal/set", payload.threadId),
+                          // No caller can leave this one, so it takes the limit.
+                          onThreadQueue("thread/goal/set", payload.threadId),
                           Effect.catch((cause) =>
                             Effect.logWarning("orchestration-v2.codex-goal-pause-failed", {
                               cause,
@@ -11713,6 +11714,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                   items: historyResponseItems(input.messages, input.context),
                 })
                 .pipe(
+                  holdThreadQueue("thread/inject_items", threadId),
                   Effect.as(true),
                   // Retry only unknown-method errors, which precede history mutation. Transport or payload errors leave delivery ambiguous.
                   Effect.catchTags({
