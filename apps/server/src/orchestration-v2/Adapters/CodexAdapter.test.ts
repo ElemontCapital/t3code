@@ -94,6 +94,9 @@ const decodeTurnCompletedNotification = Schema.decodeEffect(
   CodexSchema.V2TurnCompletedNotification,
 );
 
+const UNSENT_AFTER_EXIT =
+  "Your message was not sent: the provider process exited with code 17. Check the server logs for the provider's output, then send it again.";
+
 describe("CodexAdapter context usage", () => {
   it("uses the current context rather than cumulative processed tokens", () => {
     const usage = CodexAdapter.codexProviderTurnTokenUsage(
@@ -3221,6 +3224,7 @@ describe("CodexAdapter session lifecycle & initialize", () => {
     { what: "a message", how: "crashes", during: "thread/unsubscribe" },
     { what: "a message", how: "crashes", during: "thread/resume" },
     { what: "a message", how: "disconnects", during: "thread/resume" },
+    { what: "a message", how: "crashes", during: "thread/unarchive" },
     { what: "a wake", how: "closes", during: "thread/goal/get" },
     { what: "a wake", how: "crashes", during: "thread/goal/get" },
     { what: "/goal pause", how: "closes", during: "thread/goal/get" },
@@ -3238,13 +3242,16 @@ describe("CodexAdapter session lifecycle & initialize", () => {
           scenario: `${what}-${how}-${during}`.replaceAll(/\W+/gu, "-"),
           // Changing it makes the next turn start reload the thread.
           backgroundCompaction: Effect.sync(
-            () => hold && (during === "thread/unsubscribe" || during === "thread/resume"),
+            () =>
+              hold && ["thread/unsubscribe", "thread/resume", "thread/unarchive"].includes(during),
           ),
           client: {
             onRequest: (method, _params, _ctrl, fallback) =>
               hold && method === during
                 ? Deferred.succeed(reached, undefined).pipe(Effect.andThen(Deferred.await(failed)))
-                : fallback(),
+                : hold && method === "thread/resume"
+                  ? Effect.fail(codexRpcError(method, -32600, "session x is archived"))
+                  : fallback(),
           },
         }).pipe(Scope.provide(session));
         const first = yield* thread.turn("First");
@@ -3295,10 +3302,7 @@ describe("CodexAdapter session lifecycle & initialize", () => {
         }
         const failure = makeProviderFailure({ cause: yield* Fiber.join(starting) });
         if (how === "crashes") {
-          assert.equal(
-            failure.message,
-            "Your message was not sent: the provider process exited with code 17. Check the server logs for the provider's output, then send it again.",
-          );
+          assert.equal(failure.message, UNSENT_AFTER_EXIT);
           assert.equal(failure.code, "process_exited");
         } else {
           assert.match(
@@ -3315,36 +3319,160 @@ describe("CodexAdapter session lifecycle & initialize", () => {
       }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
   );
 
-  it.effect.each(["/compact", "/goal pause"])(
-    "says a waiting %s was not sent when the session closes",
-    (text) =>
-      Effect.gen(function* () {
-        const sent = yield* Deferred.make<void>();
-        const session = yield* Scope.make();
-        const { harness, thread } = yield* openCodexHarness({
-          scenario: `closed-before-${text.replace(/\W+/gu, "")}`,
-          client: {
-            onRequest: (method, _params, _ctrl, fallback) =>
-              method === "thread/resume"
-                ? Deferred.succeed(sent, undefined).pipe(Effect.andThen(Effect.never))
+  it.effect.each([
+    { text: "/compact", how: "closes" },
+    { text: "/goal pause", how: "closes" },
+    { text: "Hello", how: "crashes" },
+    { text: "/compact", how: "crashes" },
+    { text: "/goal pause", how: "crashes" },
+    { text: "history", how: "crashes" },
+    { text: "Hello", how: "gets unreadable output" },
+  ] as const)("says a waiting $text was not sent when the session $how", ({ text, how }) =>
+    Effect.gen(function* () {
+      const sent = yield* Deferred.make<void>();
+      const failed = yield* Deferred.make<never, CodexError.CodexAppServerError>();
+      const session = yield* Scope.make();
+      const { harness, thread, controller } = yield* openCodexHarness({
+        scenario: `${how}-before-${text}`.replace(/\W+/gu, "-"),
+        client: {
+          onRequest: (method, _params, _ctrl, fallback) =>
+            method === "thread/resume"
+              ? Deferred.succeed(sent, undefined).pipe(Effect.andThen(Deferred.await(failed)))
+              : fallback(),
+        },
+      }).pipe(Scope.provide(session));
+      const resuming = yield* harness.session
+        .resumeThread({ providerThread: thread.currentProviderThread() })
+        .pipe(Effect.forkChild({ startImmediately: true }));
+      yield* Deferred.await(sent);
+      yield* Fiber.interrupt(resuming);
+      const waiting = yield* Effect.asVoid<unknown, ProviderAdapter.ProviderAdapterError, never>(
+        text === "/compact"
+          ? thread.compact()
+          : text === "history"
+            ? harness.session.injectHistory!({
+                providerThread: thread.currentProviderThread(),
+                context: "Historical conversation",
+                messages: [],
+              })
+            : thread.startTurn(text),
+      ).pipe(Effect.flip, Effect.forkChild({ startImmediately: true }));
+      yield* TestClock.adjust("1 second");
+      if (how !== "closes") {
+        const ended =
+          how === "crashes"
+            ? new CodexError.CodexAppServerProcessExitedError({ code: 17, pid: 52 })
+            : new CodexError.CodexAppServerProtocolParseError({ operation: "decode-wire-message" });
+        yield* controller.crash(ended);
+        yield* Deferred.fail(failed, ended);
+      } else yield* Scope.close(session, Exit.void);
+      const failure = makeProviderFailure({ cause: yield* Fiber.join(waiting) });
+      assert.equal(
+        failure.message,
+        {
+          closes:
+            "Your message was not sent. Codex app-server closed before it answered. Send it again.",
+          crashes: UNSENT_AFTER_EXIT,
+          "gets unreadable output":
+            "Your message was not sent. Codex app-server stopped. Send it again.",
+        }[how],
+      );
+      assert.equal(failure.code, how === "crashes" ? "process_exited" : null);
+      if (how !== "closes") yield* Scope.close(session, Exit.void);
+    }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
+  );
+
+  it.effect.each([
+    { text: "Hello", how: "closes" },
+    { text: "Hello", how: "crashes" },
+    { text: "/compact", how: "closes" },
+    { text: "/compact", how: "crashes" },
+  ] as const)("ends the wait of $text for a stopped turn when the session $how", ({ text, how }) =>
+    Effect.gen(function* () {
+      const session = yield* Scope.make();
+      const { thread, controller } = yield* stopTurnThatNeverEnds(
+        `orphan-${how}-${text.replace("/", "")}`,
+        () => Effect.succeed({}),
+      ).pipe(Scope.provide(session));
+      const sends = () =>
+        controller
+          .requests()
+          .filter(({ method }) => method === "turn/start" || method === "thread/compact/start")
+          .length;
+      const before = sends();
+      const waiting = yield* Effect.asVoid(
+        text === "/compact" ? thread.compact() : thread.startTurn(text),
+      ).pipe(Effect.flip, Effect.forkChild({ startImmediately: true }));
+      yield* TestClock.adjust("1 second");
+      assert.isUndefined(waiting.pollUnsafe());
+      yield* how === "closes"
+        ? Scope.close(session, Exit.void)
+        : controller.crash(new CodexError.CodexAppServerProcessExitedError({ code: 17, pid: 52 }));
+      yield* TestClock.adjust("1 second");
+      assert.isDefined(waiting.pollUnsafe());
+      assert.equal(
+        makeProviderFailure({ cause: yield* Fiber.join(waiting) }).message,
+        how === "crashes"
+          ? UNSENT_AFTER_EXIT
+          : "Your message was not sent. Codex app-server closed before it answered. Send it again.",
+      );
+      assert.equal(sends(), before);
+      if (how === "crashes") yield* Scope.close(session, Exit.void);
+    }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
+  );
+
+  it.effect("fails a message when the session closes before the exit status is known", () =>
+    Effect.gen(function* () {
+      const session = yield* Scope.make();
+      const { thread, controller } = yield* openCodexHarness({
+        scenario: "closed-before-exit-status",
+      }).pipe(Scope.provide(session));
+      yield* controller.endOutput;
+      const starting = yield* thread
+        .startTurn("Hello")
+        .pipe(Effect.flip, Effect.forkChild({ startImmediately: true }));
+      yield* Scope.close(session, Exit.void);
+      yield* TestClock.adjust("1 second");
+      assert.isDefined(starting.pollUnsafe());
+      assert.match(
+        makeProviderFailure({ cause: yield* Fiber.join(starting) }).message,
+        /^Your message was not sent\. .+ Send it again\.$/,
+      );
+    }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
+  );
+
+  it.effect.each([
+    { text: "Hello", refused: "turn/start" },
+    { text: "/compact", refused: "thread/compact/start" },
+    { text: "/goal pause", refused: "thread/goal/set" },
+    { text: "/goal clear", refused: "thread/goal/clear" },
+  ])("says $text was not sent when Codex is too overloaded to take it", ({ text, refused }) =>
+    Effect.gen(function* () {
+      const { thread } = yield* openCodexHarness({
+        scenario: `overloaded-${refused.replaceAll("/", "-")}`,
+        client: {
+          onRequest: (method, params, _ctrl, fallback) =>
+            method === refused
+              ? Effect.fail(codexRpcError(method, -32001, "Server overloaded; retry later."))
+              : method === "thread/goal/get"
+                ? Effect.succeed({
+                    goal: codexGoal((params as { readonly threadId: string }).threadId, "active"),
+                  })
                 : fallback(),
-          },
-        }).pipe(Scope.provide(session));
-        const resuming = yield* harness.session
-          .resumeThread({ providerThread: thread.currentProviderThread() })
-          .pipe(Effect.forkChild({ startImmediately: true }));
-        yield* Deferred.await(sent);
-        yield* Fiber.interrupt(resuming);
-        const waiting = yield* (
-          text === "/compact" ? thread.compact() : thread.startTurn(text)
-        ).pipe(Effect.flip, Effect.forkChild({ startImmediately: true }));
-        yield* TestClock.adjust("1 second");
-        yield* Scope.close(session, Exit.void);
-        assert.equal(
-          makeProviderFailure({ cause: yield* Fiber.join(waiting) }).message,
-          "Your message was not sent. Codex app-server closed before it answered. Send it again.",
-        );
-      }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
+        },
+      });
+      const failure = yield* Effect.asVoid(
+        text === "/compact" ? thread.compact() : thread.startTurn(text),
+      ).pipe(Effect.flip);
+      assert.isTrue(
+        Predicate.hasProperty(failure, "cause") &&
+          Predicate.isTagged(failure.cause, "CodexRequestNotSentError"),
+      );
+      assert.equal(
+        makeProviderFailure({ cause: failure }).message,
+        "Your message was not sent, because Codex was overloaded. Send it again.",
+      );
+    }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
   );
 
   it.effect("lets a resume that was never sent be tried again after the session closes", () =>

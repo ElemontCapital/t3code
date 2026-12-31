@@ -150,6 +150,8 @@ export interface FakeCodexClientController {
     readonly itemId?: string;
   }) => Effect.Effect<void, CodexError.CodexAppServerError>;
   readonly crash: (error: CodexError.CodexAppServerError) => Effect.Effect<void>;
+  /** The output ends, and the exit status is still to come. */
+  readonly endOutput: Effect.Effect<void>;
   readonly requests: () => ReadonlyArray<RecordedCodexRequest>;
   readonly notifications: () => ReadonlyArray<RecordedCodexRequest>;
 }
@@ -185,6 +187,7 @@ export const makeFakeCodexClient = Effect.fn("CodexFakeClient.make")(function* (
   Scope.Scope
 > {
   const termination = yield* Deferred.make<never, CodexError.CodexAppServerError>();
+  let outputEnded = false;
   const fibers = yield* FiberSet.make();
   const recordedRequests: Array<RecordedCodexRequest> = [];
   const recordedNotifications: Array<RecordedCodexRequest> = [];
@@ -394,6 +397,9 @@ export const makeFakeCodexClient = Effect.fn("CodexFakeClient.make")(function* (
       });
     }),
     crash: (error) => Deferred.fail(termination, error).pipe(Effect.asVoid),
+    endOutput: Effect.sync(() => {
+      outputEnded = true;
+    }),
     requests: () => recordedRequests.slice(),
     notifications: () => recordedNotifications.slice(),
   };
@@ -638,7 +644,7 @@ export const makeFakeCodexClient = Effect.fn("CodexFakeClient.make")(function* (
       respondError: () => Effect.void,
     },
     awaitTermination: Deferred.await(termination),
-    terminated: Deferred.isDone(termination),
+    terminated: Effect.map(Deferred.isDone(termination), (done) => done || outputEnded),
     inbound: Effect.sync(() => ({ messages: inboundMessages, handling: options.handling?.() })),
     request: ((method, payload) =>
       dispatchRequest(method, payload)) as CodexClient.CodexAppServerClient["Service"]["request"],

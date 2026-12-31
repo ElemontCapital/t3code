@@ -689,6 +689,8 @@ const CODEX_APP_SERVER_STUCK_HANDLER_WINDOWS = 3;
 const CODEX_APP_SERVER_OVERLOADED_RETRY = "5 seconds";
 // Timers run before input, so a machine back from sleep needs a moment to read what arrived.
 const CODEX_APP_SERVER_READ_GRACE = "5 seconds";
+// The protocol client waits up to 250 ms for the exit status.
+const CODEX_APP_SERVER_EXIT_STATUS_WAIT = "1 second";
 
 class CodexAppServerUnresponsiveError extends Schema.TaggedError<CodexAppServerUnresponsiveError>()(
   "CodexAppServerUnresponsiveError",
@@ -759,14 +761,18 @@ class CodexRequestNotSentError extends Schema.TaggedError<CodexRequestNotSentErr
     if (isConnectionLostError(cause)) {
       return "Your message was not sent. Codex app-server stopped. Send it again.";
     }
-    return isCodexAppServerRequestError(cause) &&
-      cause.code === CodexProtocol.CODEX_OVERLOADED_ERROR_CODE
+    return isOverloadedError(cause)
       ? "Your message was not sent, because Codex was overloaded. Send it again."
       : "";
   }
 }
-const beforeSending = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
-  Effect.mapError(effect, (cause) => new CodexRequestNotSentError({ cause }));
+const isOverloadedError = (error: unknown) =>
+  isCodexAppServerRequestError(error) && error.code === CodexProtocol.CODEX_OVERLOADED_ERROR_CODE;
+// Codex's transport refuses a request with this error before Codex sees it.
+const overloadedAsUnsent = <A, E, R>(request: Effect.Effect<A, E, R>) =>
+  Effect.mapError(request, (error) =>
+    isOverloadedError(error) ? new CodexRequestNotSentError({ cause: error }) : error,
+  );
 
 function codexMcpAppResourceUri(item: CodexDynamicToolItem): string | undefined {
   if (item.type !== "mcpToolCall") return undefined;
@@ -3060,6 +3066,9 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
         // Queue.fail lets readers take items already buffered before they see the failure.
         // Buffered events drain before the session manager drops this runtime; refuse work meanwhile.
         let retired = false;
+        const appServerGone = yield* Deferred.make<never, CodexAppServerClosedError>();
+        const endWaits = Deferred.fail(appServerGone, new CodexAppServerClosedError());
+        yield* Scope.addFinalizer(scope, endWaits);
         const retireAppServer = (cause: unknown) =>
           Effect.suspend(() => {
             retired = true;
@@ -3070,7 +3079,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                 providerSessionId: input.providerSessionId,
                 cause,
               }),
-            );
+            ).pipe(Effect.andThen(endWaits));
           });
         const sessionEnded = () => retired || scope.state._tag === "Closed";
         const rejectIfRetired = client.terminated.pipe(
@@ -3080,19 +3089,32 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               : Effect.void,
           ),
         );
-        // For a message, whose sender is told how the app-server ended. A session T3 closes ends it
-        // too, which is no crash.
-        const refuseUnsent = client.terminated.pipe(
-          Effect.flatMap(
-            (
-              terminated,
-            ): Effect.Effect<void, CodexErrors.CodexAppServerError | CodexAppServerRetiredError> =>
-              terminated && scope.state._tag !== "Closed"
-                ? client.awaitTermination
-                : rejectIfRetired,
+        // Fails with how the app-server ended, if it ended by itself. A session T3 closes ends it
+        // too, which is no crash, and can leave the exit status unread.
+        const refuseCrashed = client.terminated.pipe(
+          Effect.flatMap((terminated) =>
+            terminated && scope.state._tag !== "Closed"
+              ? client.awaitTermination.pipe(
+                  Effect.mapError((error) =>
+                    error._tag === "CodexAppServerProcessExitedError"
+                      ? error
+                      : new CodexErrors.CodexAppServerInputStreamEndedError(),
+                  ),
+                  Effect.timeoutOrElse({
+                    duration: CODEX_APP_SERVER_EXIT_STATUS_WAIT,
+                    orElse: () => Effect.fail(new CodexAppServerRetiredError()),
+                  }),
+                )
+              : Effect.void,
           ),
-          beforeSending,
         );
+        // For the steps ahead of a message, whose sender is told how the app-server ended.
+        const beforeSending = <A, E, R>(step: Effect.Effect<A, E, R>) =>
+          step.pipe(
+            Effect.tapError(() => refuseCrashed),
+            Effect.mapError((cause) => new CodexRequestNotSentError({ cause })),
+          );
+        const refuseUnsent = beforeSending(rejectIfRetired);
         yield* client.awaitTermination.pipe(Effect.catch(retireAppServer), Effect.forkScoped);
         // Quiet tools keep an app-server quiet, so an overdue request probes it. Any message counts
         // as an answer, except the overload error, and none can be read while a handler blocks
@@ -3101,9 +3123,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           const before = yield* client.inbound;
           const probe = yield* client.request("thread/loaded/list", { limit: 1 }).pipe(
             Effect.retry({
-              while: (error) =>
-                isCodexAppServerRequestError(error) &&
-                error.code === CodexProtocol.CODEX_OVERLOADED_ERROR_CODE,
+              while: isOverloadedError,
               schedule: Schedule.spaced(CODEX_APP_SERVER_OVERLOADED_RETRY),
               // Until the window ends.
               times: 11,
@@ -11079,6 +11099,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           const age = (yield* Clock.currentTimeMillis) - orphan.since;
           if (age >= toMillis(CODEX_APP_SERVER_REQUEST_DEADLINE)) marker.stall();
           const waited = yield* Deferred.await(orphan.ended).pipe(
+            Effect.raceFirst(Deferred.await(appServerGone)),
             Effect.timeoutOption(CODEX_APP_SERVER_REQUEST_DEADLINE),
             Effect.ensuring(marker.end),
           );
@@ -11270,6 +11291,9 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                       ),
                     )
                 ).pipe(
+                  // A retry resends no prompt.
+                  (answered) =>
+                    continuation === undefined ? overloadedAsUnsent(answered) : answered,
                   Effect.flatMap(adoptStartedTurn),
                   // turn/started named this start's turn, so only the answer is missing. The run
                   // has its turn, and failing it would interrupt work that is under way.
@@ -11577,7 +11601,11 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
             if (command.type === "clear") {
               const { cleared } = yield* client
                 .request("thread/goal/clear", { threadId })
-                .pipe(holdThreadQueue("thread/goal/clear", threadId), whenQueueFree);
+                .pipe(
+                  holdThreadQueue("thread/goal/clear", threadId),
+                  overloadedAsUnsent,
+                  whenQueueFree,
+                );
               goalsByNativeThread.set(threadId, null);
               return yield* completeGoalCommandTurn(turnInput, cleared ? null : "No goal is set.");
             }
@@ -11587,7 +11615,11 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
             if (command.type === "pause") {
               const { goal } = yield* client
                 .request("thread/goal/set", { threadId, status: "paused" })
-                .pipe(holdThreadQueue("thread/goal/set", threadId), whenQueueFree);
+                .pipe(
+                  holdThreadQueue("thread/goal/set", threadId),
+                  overloadedAsUnsent,
+                  whenQueueFree,
+                );
               goalsByNativeThread.set(threadId, providerGoalFromCodex(goal));
               return yield* completeGoalCommandTurn(turnInput, null);
             }
@@ -12092,6 +12124,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                   yield* awaitStoppedStart(threadId).pipe(beforeSending);
                 } else break;
               }
+              yield* refuseUnsent;
               yield* refuseIfUnloaded(
                 turnInput,
                 threadId,
@@ -12104,6 +12137,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               // Clear on interruption; a late turn/started must not be adopted after an interrupted start.
               yield* client.request("thread/compact/start", { threadId }).pipe(
                 holdThreadQueue("thread/compact/start", threadId),
+                overloadedAsUnsent,
                 Effect.onError(() =>
                   Ref.update(pendingRootTurns, (current) => {
                     const next = new Map(current);
@@ -12155,14 +12189,9 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                   // payload errors leave delivery ambiguous.
                   Effect.catchTags({
                     CodexAppServerRequestError: (error) =>
-                      error.code === -32601
-                        ? Effect.succeed(false)
-                        : Effect.fail(
-                            error.code === CodexProtocol.CODEX_OVERLOADED_ERROR_CODE
-                              ? new CodexRequestNotSentError({ cause: error })
-                              : error,
-                          ),
+                      error.code === -32601 ? Effect.succeed(false) : Effect.fail(error),
                   }),
+                  overloadedAsUnsent,
                 );
             },
             Effect.mapError(
