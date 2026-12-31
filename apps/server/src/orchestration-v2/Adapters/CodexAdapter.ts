@@ -3803,8 +3803,8 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                 Effect.forkIn(scope, { startImmediately: true }),
               );
             });
-        // For a request its caller gives up on by a time limit: Codex still holds the thread's later
-        // requests behind it.
+        // For a request its caller gives up on by a time limit: Codex still holds the thread's
+        // later requests behind it.
         const onThreadQueue = (method: string, nativeThreadId: string) =>
           withAppServerDeadline(
             method,
@@ -3941,7 +3941,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                 (nativeThreadId === null || operation.threadId === nativeThreadId),
             ),
           );
-        // Whether restarting would end nobody's work. Not wanted: a stopped turn, or a call overdue.
+        // Whether restarting would end nobody's work. A stopped turn or an overdue call is not work.
         // `own` is the stuck request's thread: what its finished turns left running is lost anyway.
         // With `jammed` its queue is stuck, so its calls and goal pause do not count; a turn it
         // runs, or one Codex is about to continue, still does.
@@ -4005,8 +4005,8 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           threadId: nativeThreadId,
           appThreadId: appThreadByNativeThread.get(nativeThreadId) ?? null,
         });
-        // Codex queues a thread's requests, so one nobody waits for holds back the next. Wait for it
-        // here instead, before anything is sent, so the next one can still fail on its own.
+        // Codex queues a thread's requests, so one nobody waits for holds back the next. Wait for
+        // it here instead, before anything is sent, so the next one can still fail on its own.
         const awaitThreadQueue = Effect.fnUntraced(function* (threadId: string) {
           const stopped = stoppedStarts.get(threadId);
           const abandoned = abandonedRequests.get(threadId);
@@ -10846,7 +10846,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
             ]);
             return { pendingTurn, turnStartParams, previousTurns };
           },
-          (effect, threadId) => withRetryDeadline(effect, threadId),
+          (effect, threadId) => withRetryDeadline(beforeSending(effect), threadId),
         );
 
         const interruptStoppedTurn = Effect.fnUntraced(function* (
@@ -10925,7 +10925,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                 stopped.claimed
                   ? Effect.void
                   : isCodexRejection(error)
-                    ? // Rejected, so no turn started. Drop the entry, or a later turn would take it.
+                    ? // Rejected, so no turn started. A later turn must not take the entry.
                       dropPendingTurn(threadId, pendingTurn)
                     : pendingTurn.unloadSent
                       ? endUnloadedStart
@@ -11116,7 +11116,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           function* (
             turnInput: ProviderAdapter.ProviderAdapterTurnInput,
             codexInput: ReadonlyArray<CodexSchema.V2UserInput>,
-            // The turn continues the goal for a run a restart cut off, when the goal is still active.
+            // The turn continues the goal, if still active, for a run a restart cut off.
             continuesRestartGoal = false,
           ) {
             const threadId = yield* getNativeThreadId(turnInput.providerThread);
@@ -11143,6 +11143,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                 if (Deferred.isDoneUnsafe(continuation.stop)) return yield* retryStopped;
               }
               yield* refuseIfUnloaded(turnInput, threadId, unloads, CODEX_UNLOADED_BEFORE_START);
+              yield* rejectIfRetired.pipe(beforeSending);
               const orphan = orphanTurns.get(threadId);
               if (orphan !== undefined) {
                 yield* awaitOrphanEnd(threadId, orphan).pipe(beforeSending, (effect) =>
@@ -11153,7 +11154,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               const goal = continuesRestartGoal ? goalsByNativeThread.get(threadId) : undefined;
               const activeGoal = goal?.status === "active" ? goal : undefined;
               if (activeGoal?.objective === restartObjective) {
-                // Meanwhile a turn can be lost, or a request Codex queues the start behind given up on.
+                // Meanwhile a turn can be lost, or a request ahead of the start given up on.
                 if (abandonedRequests.has(threadId) || stoppedStarts.get(threadId)?.lost) {
                   yield* awaitStoppedStart(threadId).pipe(beforeSending, (effect) =>
                     withRetryDeadline(effect, threadId),
@@ -12000,7 +12001,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                     appThreadId == null ? resume : reportingResume(appThreadId, resume),
                   ),
                   Effect.flatMap(decodeCodexResumeMetadata),
-                  // Stay registered: a lost or undecodable response may still have resumed the thread.
+                  // Stay registered: a lost or undecodable response may have resumed the thread.
                   Effect.onError(() =>
                     Effect.suspend(() => {
                       if (previousRoot !== undefined) {
@@ -12125,7 +12126,8 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                 .pipe(
                   holdThreadQueue("thread/inject_items", threadId),
                   Effect.as(true),
-                  // An unknown method or a full queue precedes history mutation. Transport or payload errors leave delivery ambiguous.
+                  // An unknown method or a full queue precedes history mutation. Transport or
+                  // payload errors leave delivery ambiguous.
                   Effect.catchTags({
                     CodexAppServerRequestError: (error) =>
                       error.code === -32601

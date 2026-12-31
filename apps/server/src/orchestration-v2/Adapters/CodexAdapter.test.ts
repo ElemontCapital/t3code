@@ -3214,6 +3214,52 @@ describe("CodexAdapter session lifecycle & initialize", () => {
       }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
   );
 
+  it.effect.each([
+    { how: "closes", during: "config/read" },
+    { how: "crashes", during: "config/read" },
+    { how: "closes", during: "thread/unsubscribe" },
+  ] as const)(
+    "says a message was not sent when the session $how during the $during before it",
+    ({ how, during }) =>
+      Effect.gen(function* () {
+        const reached = yield* Deferred.make<void>();
+        const failed = yield* Deferred.make<never, CodexError.CodexAppServerError>();
+        let hold = false;
+        let offers = 0;
+        const session = yield* Scope.make();
+        const { thread, controller } = yield* openCodexHarness({
+          scenario: `message-${how}-${during.replace("/", "-")}`,
+          // Changing it makes the next turn start reload the thread.
+          backgroundCompaction: Effect.sync(() => hold && during === "thread/unsubscribe"),
+          client: {
+            onRequest: (method, _params, _ctrl, fallback) =>
+              hold && method === during
+                ? Deferred.succeed(reached, undefined).pipe(Effect.andThen(Deferred.await(failed)))
+                : fallback(),
+          },
+        }).pipe(Scope.provide(session));
+        hold = true;
+        const starting = yield* thread
+          .startTurn("Hello", { onPromptOffer: Effect.sync(() => void (offers += 1)) })
+          .pipe(Effect.flip, Effect.forkChild({ startImmediately: true }));
+        yield* Deferred.await(reached);
+        if (how === "closes") yield* Scope.close(session, Exit.void);
+        else {
+          const exited = new CodexError.CodexAppServerProcessExitedError({ code: 17, pid: 52 });
+          yield* controller.crash(exited);
+          yield* Deferred.fail(failed, exited);
+        }
+        yield* TestClock.adjust("121 seconds");
+        assert.match(
+          makeProviderFailure({ cause: yield* Fiber.join(starting) }).message,
+          /^Your message was not sent\. Codex app-server .+ Send it again\.$/,
+        );
+        assert.equal(offers, 0);
+        assert.isFalse(controller.requests().some(({ method }) => method === "turn/start"));
+        if (how === "crashes") yield* Scope.close(session, Exit.void);
+      }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
+  );
+
   it.effect.each(["/compact", "/goal pause"])(
     "says a waiting %s was not sent when the session closes",
     (text) =>

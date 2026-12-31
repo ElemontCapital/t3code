@@ -180,9 +180,12 @@ export const deliverContextHandoffs = Effect.fn("orchestrationV2.deliverContextH
               sent = true;
             })
             .pipe(
-              Effect.tapError((error) =>
-                input.injectionRefused?.(error) === true ? unsent : Effect.void,
-              ),
+              Effect.tapError((error) => {
+                if (input.injectionRefused?.(error) !== true) return Effect.void;
+                // A Stop can cut this write short, and then has to repeat it.
+                sent = false;
+                return unsent;
+              }),
             ),
         ),
         Effect.onInterrupt(() => (sent ? Effect.void : unsent)),

@@ -780,4 +780,27 @@ it.layer(NodeServices.layer)("effect-codex-app-server protocol", (it) => {
       assert.isTrue(terminated);
     }),
   );
+
+  it.effect("reports the end of its input while it still waits for the exit status", () =>
+    Effect.gen(function* () {
+      const { stdio, input } = yield* makeInMemoryStdio();
+      const exitError = new CodexError.CodexAppServerProcessExitedError({ code: 17 });
+      const asked = yield* Deferred.make<void>();
+      const ended = yield* Deferred.make<CodexError.CodexAppServerError>();
+      const transport = yield* CodexProtocol.makeCodexAppServerPatchedProtocol({
+        stdio,
+        terminationError: Deferred.succeed(asked, undefined).pipe(
+          Effect.andThen(Effect.sleep("100 millis")),
+          Effect.as(exitError),
+        ),
+        onTermination: (error) => Deferred.succeed(ended, error).pipe(Effect.asVoid),
+      });
+      yield* Queue.end(input);
+      yield* Deferred.await(asked);
+      assert.isFalse(yield* Deferred.isDone(ended));
+      assert.isTrue(yield* transport.terminated);
+      yield* TestClock.adjust("100 millis");
+      assert.strictEqual(yield* Deferred.await(ended), exitError);
+    }),
+  );
 });

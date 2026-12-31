@@ -871,6 +871,33 @@ describe("handoff delivery", () => {
     }),
   );
 
+  it.effect("keeps refused history for the next turn when a Stop cuts its record short", () =>
+    Effect.gen(function* () {
+      const statuses: Array<string | undefined> = [];
+      const recording = yield* Deferred.make<void>();
+      const delivering = yield* deliverContextHandoffs({
+        handoffs: [handoff],
+        providerThread,
+        budget: 10_000,
+        alreadyDeliveredItemIds: new Set(),
+        inject: (_history, onSend) =>
+          Effect.sync(onSend).pipe(Effect.andThen(Effect.fail("overloaded"))),
+        injectionRefused: (failure) => failure === "overloaded",
+        persist: ({ delivery }) =>
+          Effect.gen(function* () {
+            // The first attempt to record it as unsent hangs until the Stop.
+            if (delivery === undefined && (yield* Deferred.succeed(recording, undefined))) {
+              return yield* Effect.never;
+            }
+            statuses.push(delivery?.status);
+          }),
+      }).pipe(Effect.forkChild({ startImmediately: true }));
+      yield* Deferred.await(recording);
+      yield* Fiber.interrupt(delivering);
+      assert.deepEqual(statuses, ["pending", undefined]);
+    }),
+  );
+
   it.effect("does not redeliver after ambiguous injection failure", () =>
     Effect.gen(function* () {
       let durable = handoff;
