@@ -322,6 +322,7 @@ const PROMPT_REFUSAL_TAGS = [
   "ClaudeAppendSystemPromptMissingValueError",
   "ClaudeSettingsLaunchArgError",
   "ClaudeMcpRegistrationTimeoutError",
+  "CodexRequestNotSentError",
 ] as const;
 
 const refusedBeforePrompt = (error: unknown): boolean =>
@@ -333,11 +334,23 @@ const refusedBeforePrompt = (error: unknown): boolean =>
   (Predicate.hasProperty(error, "cause") && refusedBeforePrompt(error.cause));
 
 // The provider may have acted on a request it never answered, so a retry could duplicate it.
-const OUTCOME_UNKNOWN_TAGS = ["CodexAppServerUnresponsiveError"] as const;
+const OUTCOME_UNKNOWN_TAGS = [
+  "CodexAppServerUnresponsiveError",
+  "CodexAppServerClosedError",
+] as const;
 
 const outcomeUnknown = (error: unknown): boolean =>
   OUTCOME_UNKNOWN_TAGS.some((tag) => Predicate.isTagged(error, tag)) ||
   (Predicate.hasProperty(error, "cause") && outcomeUnknown(error.cause));
+
+// Codex never handled the resume: its session had ended, or its transport refused the request
+// (-32001). The native thread is fine, so another attempt can resume it.
+const resumeNeverRan = (error: unknown): boolean =>
+  Predicate.isTagged(error, "CodexAppServerRetiredError") ||
+  (Predicate.isTagged(error, "CodexAppServerRequestError") &&
+    Predicate.hasProperty(error, "code") &&
+    error.code === -32001) ||
+  (Predicate.hasProperty(error, "cause") && resumeNeverRan(error.cause));
 
 // An ACP agent that restarted under a loaded thread reloads its session when the turn starts, before
 // any prompt. A failed reload is a failed resume that surfaced after the run began.
@@ -2948,12 +2961,13 @@ export const layer: Layer.Layer<
         resumedRetryHandoff = undefined;
         if (!(yield* isCurrentAttemptInStatus("starting"))) return undefined;
         // Another client is still writing to the native thread, the provider may have resumed it
-        // without answering, or it is an import with nothing to carry over. A fresh session would
-        // split the conversation.
+        // without answering, or never saw the request, or it is an import with nothing to carry
+        // over. A fresh session would split the conversation.
         if (
           resumed._tag === "Failure" &&
           (resumed.failure._tag === "ProviderAdapterThreadInUseError" ||
             requireExistingSession ||
+            resumeNeverRan(resumed.failure) ||
             outcomeUnknown(resumed.failure))
         ) {
           return yield* loadFromProvider(Effect.fail(resumed.failure));
@@ -3424,11 +3438,16 @@ export const layer: Layer.Layer<
             ...(session.injectHistory === undefined
               ? {}
               : {
-                  inject: (history: ProviderAdapter.ProviderAdapterHistoricalContext) =>
+                  inject: (
+                    history: ProviderAdapter.ProviderAdapterHistoricalContext,
+                    onSend: () => void,
+                  ) =>
                     session.injectHistory!({
                       providerThread: targetThread,
                       ...history,
+                      onSend,
                     }),
+                  injectionRefused: refusedBeforePrompt,
                 }),
             persist: (handoff) =>
               persistHandoff(handoff, unstoredHandoffIds.has(handoff.id)).pipe(

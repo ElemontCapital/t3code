@@ -16,7 +16,9 @@ import {
 } from "@t3tools/contracts/orchestrationV2";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Schema from "effect/Schema";
 import {
   contextUsageForHandoff,
@@ -826,6 +828,74 @@ describe("handoff delivery", () => {
         yield* next.delivered;
         assert.equal(durable.delivery?.status, "inline");
       }),
+  );
+
+  it.effect.each([
+    { when: "before", after: ["pending", undefined] },
+    { when: "after", after: ["pending"] },
+  ])("records history stopped $when it is sent as $after", ({ when, after }) =>
+    Effect.gen(function* () {
+      const statuses: Array<string | undefined> = [];
+      const started = yield* Deferred.make<void>();
+      const delivering = yield* deliverContextHandoffs({
+        handoffs: [handoff],
+        providerThread,
+        budget: 10_000,
+        alreadyDeliveredItemIds: new Set(),
+        inject: (_history, onSend) => {
+          if (when === "after") onSend();
+          return Deferred.succeed(started, undefined).pipe(Effect.andThen(Effect.never));
+        },
+        persist: (handoff) => Effect.sync(() => void statuses.push(handoff.delivery?.status)),
+      }).pipe(Effect.forkChild({ startImmediately: true }));
+      yield* Deferred.await(started);
+      yield* Fiber.interrupt(delivering);
+      assert.deepEqual(statuses, after);
+    }),
+  );
+
+  it.effect("keeps history for the next turn when its injection was never sent", () =>
+    Effect.gen(function* () {
+      const statuses: Array<string | undefined> = [];
+      const error = yield* deliverContextHandoffs({
+        handoffs: [handoff],
+        providerThread,
+        budget: 10_000,
+        alreadyDeliveredItemIds: new Set(),
+        inject: () => Effect.fail("not sent"),
+        injectionRefused: (failure) => failure === "not sent",
+        persist: (handoff) => Effect.sync(() => void statuses.push(handoff.delivery?.status)),
+      }).pipe(Effect.flip);
+      assert.equal(error, "not sent");
+      assert.deepEqual(statuses, ["pending", undefined]);
+    }),
+  );
+
+  it.effect("keeps refused history for the next turn when a Stop cuts its record short", () =>
+    Effect.gen(function* () {
+      const statuses: Array<string | undefined> = [];
+      const recording = yield* Deferred.make<void>();
+      const delivering = yield* deliverContextHandoffs({
+        handoffs: [handoff],
+        providerThread,
+        budget: 10_000,
+        alreadyDeliveredItemIds: new Set(),
+        inject: (_history, onSend) =>
+          Effect.sync(onSend).pipe(Effect.andThen(Effect.fail("overloaded"))),
+        injectionRefused: (failure) => failure === "overloaded",
+        persist: ({ delivery }) =>
+          Effect.gen(function* () {
+            // The first attempt to record it as unsent hangs until the Stop.
+            if (delivery === undefined && (yield* Deferred.succeed(recording, undefined))) {
+              return yield* Effect.never;
+            }
+            statuses.push(delivery?.status);
+          }),
+      }).pipe(Effect.forkChild({ startImmediately: true }));
+      yield* Deferred.await(recording);
+      yield* Fiber.interrupt(delivering);
+      assert.deepEqual(statuses, ["pending", undefined]);
+    }),
   );
 
   it.effect("does not redeliver after ambiguous injection failure", () =>

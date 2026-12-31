@@ -1,8 +1,10 @@
 import * as CodexClient from "effect-codex-app-server/client";
 import * as CodexError from "effect-codex-app-server/errors";
+import * as CodexProtocol from "effect-codex-app-server/protocol";
 import * as Cause from "effect/Cause";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as FiberSet from "effect/FiberSet";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
@@ -13,6 +15,7 @@ import * as CodexAdapterSupport from "./CodexAdapterSupport.ts";
 
 const decodeCodexTurnStartParams = Schema.decodeUnknownEffect(CodexClient.V2TurnStartParams);
 const isCodexAppServerError = Schema.is(CodexError.CodexAppServerError);
+const isCodexAppServerRequestError = Schema.is(CodexError.CodexAppServerRequestError);
 
 export interface RecordedCodexRequest {
   readonly method: string;
@@ -49,6 +52,8 @@ export interface FakeCodexClientOptions {
     controller: FakeCodexClientController,
     defaultHandle: () => Effect.Effect<unknown, CodexError.CodexAppServerError>,
   ) => Effect.Effect<unknown, CodexError.CodexAppServerError>;
+  /** The notification whose handler the client's reader is inside. */
+  readonly handling?: () => string | undefined;
   readonly onNotify?: (
     method: string,
     params: unknown,
@@ -145,6 +150,8 @@ export interface FakeCodexClientController {
     readonly itemId?: string;
   }) => Effect.Effect<void, CodexError.CodexAppServerError>;
   readonly crash: (error: CodexError.CodexAppServerError) => Effect.Effect<void>;
+  /** The output ends, and the exit status is still to come. */
+  readonly endOutput: Effect.Effect<void>;
   readonly requests: () => ReadonlyArray<RecordedCodexRequest>;
   readonly notifications: () => ReadonlyArray<RecordedCodexRequest>;
 }
@@ -180,6 +187,7 @@ export const makeFakeCodexClient = Effect.fn("CodexFakeClient.make")(function* (
   Scope.Scope
 > {
   const termination = yield* Deferred.make<never, CodexError.CodexAppServerError>();
+  let outputEnded = false;
   const fibers = yield* FiberSet.make();
   const recordedRequests: Array<RecordedCodexRequest> = [];
   const recordedNotifications: Array<RecordedCodexRequest> = [];
@@ -200,6 +208,7 @@ export const makeFakeCodexClient = Effect.fn("CodexFakeClient.make")(function* (
 
   let threadCounter = 0;
   let turnCounter = 0;
+  let inboundMessages = 0;
   let itemCounter = 0;
   let lastTurn: { readonly threadId: string; readonly turnId: string } | undefined;
 
@@ -208,6 +217,7 @@ export const makeFakeCodexClient = Effect.fn("CodexFakeClient.make")(function* (
       method: string,
       params: unknown,
     ) {
+      inboundMessages += 1;
       const handler = notificationHandlers.get(method);
       if (handler !== undefined) {
         return yield* handler(params);
@@ -220,6 +230,7 @@ export const makeFakeCodexClient = Effect.fn("CodexFakeClient.make")(function* (
       method: string,
       params: unknown,
     ) {
+      inboundMessages += 1;
       const handler = requestHandlers.get(method);
       if (handler !== undefined) {
         return yield* handler(params);
@@ -386,6 +397,9 @@ export const makeFakeCodexClient = Effect.fn("CodexFakeClient.make")(function* (
       });
     }),
     crash: (error) => Deferred.fail(termination, error).pipe(Effect.asVoid),
+    endOutput: Effect.sync(() => {
+      outputEnded = true;
+    }),
     requests: () => recordedRequests.slice(),
     notifications: () => recordedNotifications.slice(),
   };
@@ -589,9 +603,26 @@ export const makeFakeCodexClient = Effect.fn("CodexFakeClient.make")(function* (
     Effect.suspend(() => {
       recordedRequests.push({ method, params });
       const fallback = () => defaultHandleRequest(method, params);
-      return options.onRequest
+      const answer = options.onRequest
         ? options.onRequest(method, params, controller, fallback)
         : fallback();
+      // An answer, an error too, is a message the client read.
+      return answer.pipe(
+        Effect.onExit((exit) =>
+          Effect.sync(() => {
+            const failure = Exit.isFailure(exit) ? Cause.squash(exit.cause) : undefined;
+            if (
+              !(Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)) &&
+              !(
+                isCodexAppServerRequestError(failure) &&
+                failure.code === CodexProtocol.CODEX_OVERLOADED_ERROR_CODE
+              )
+            ) {
+              inboundMessages += 1;
+            }
+          }),
+        ),
+      );
     });
 
   const dispatchNotify = (
@@ -613,6 +644,8 @@ export const makeFakeCodexClient = Effect.fn("CodexFakeClient.make")(function* (
       respondError: () => Effect.void,
     },
     awaitTermination: Deferred.await(termination),
+    terminated: Effect.map(Deferred.isDone(termination), (done) => done || outputEnded),
+    inbound: Effect.sync(() => ({ messages: inboundMessages, handling: options.handling?.() })),
     request: ((method, payload) =>
       dispatchRequest(method, payload)) as CodexClient.CodexAppServerClient["Service"]["request"],
     notify: (method, payload) => dispatchNotify(method, payload),

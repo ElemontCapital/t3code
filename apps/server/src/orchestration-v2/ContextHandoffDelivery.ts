@@ -61,9 +61,13 @@ export const deliverContextHandoffs = Effect.fn("orchestrationV2.deliverContextH
     readonly budget: number | Effect.Effect<number, BudgetError>;
     readonly deferInline?: boolean;
     readonly alreadyDeliveredItemIds: ReadonlySet<string>;
+    /** Calls onSend right before the history is sent; interrupted before that, none was. */
     readonly inject?: (
       history: ProviderAdapter.ProviderAdapterHistoricalContext,
+      onSend: () => void,
     ) => Effect.Effect<boolean, InjectError>;
+    /** Whether a failed injection never reached the provider, so delivery is not in doubt. */
+    readonly injectionRefused?: (error: InjectError) => boolean;
     readonly persist: (handoff: OrchestrationV2ContextHandoff) => Effect.Effect<void, PersistError>;
   }) {
     const nativeThreadId = input.providerThread.nativeThreadRef?.nativeId ?? undefined;
@@ -168,11 +172,24 @@ export const deliverContextHandoffs = Effect.fn("orchestrationV2.deliverContextH
       ) {
         return yield* new ContextHandoffDeliveryUncertainError();
       }
-      yield* persist("pending");
-      const injected = yield* input.inject({
-        messages: selected.messages,
-        context: selected.context,
-      });
+      let sent = false;
+      const injected = yield* persist("pending").pipe(
+        Effect.andThen(
+          input
+            .inject({ messages: selected.messages, context: selected.context }, () => {
+              sent = true;
+            })
+            .pipe(
+              Effect.tapError((error) => {
+                if (input.injectionRefused?.(error) !== true) return Effect.void;
+                // A Stop can cut this write short, and then has to repeat it.
+                sent = false;
+                return unsent;
+              }),
+            ),
+        ),
+        Effect.onInterrupt(() => (sent ? Effect.void : unsent)),
+      );
       if (injected) {
         yield* persist("injected");
         return NOTHING_INLINE;

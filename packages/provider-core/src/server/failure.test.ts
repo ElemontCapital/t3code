@@ -133,6 +133,16 @@ it("preserves actionable T3 errors wrapped by turn startup", () => {
     }).message,
     unanswered.message,
   );
+  const notStarted = {
+    _tag: "CodexTurnNotStartedError",
+    message: "T3 unloaded this thread before this turn started. Try again.",
+  };
+  assert.equal(
+    makeProviderFailure({
+      cause: Cause.fail({ _tag: "ProviderAdapterTurnStartError", cause: notStarted }),
+    }).message,
+    notStarted.message,
+  );
 });
 
 it("explains ACP sign-in and MCP startup failures without exposing agent details", () => {

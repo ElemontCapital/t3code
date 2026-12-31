@@ -11,6 +11,7 @@ import {
   type ProviderSessionId,
 } from "@t3tools/contracts/baseSchemas";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import { CodexSettings } from "@t3tools/contracts/settings";
 import {
   type OrchestrationV2AppThread,
   type OrchestrationV2ProviderCapabilities,
@@ -61,7 +62,20 @@ import {
   codexViewedIdlePolicy,
   CodexProviderCapabilities,
 } from "./Adapters/CodexAdapterSupport.ts";
+import * as Digest from "effect/crypto/Digest";
+import * as AdapterHarness from "@t3tools/provider-testing/adapterHarness";
+import * as CodexSampleUsage from "../usage/CodexSampleUsage.ts";
+import { ServerConfig } from "../config.ts";
+import * as ProviderReplayHarness from "../../testkit/ProviderReplayHarness.ts";
+import * as Semaphore from "effect/Semaphore";
+import * as Schema from "effect/Schema";
+import * as CodexAdapter from "./Adapters/CodexAdapter.ts";
 import { normalizeCodexThreadLoadModelSelection } from "./Adapters/CodexAdapter.ts";
+import {
+  type FakeCodexClientController,
+  type FakeCodexClientOptions,
+  makeFakeCodexClient,
+} from "./Adapters/CodexFakeClient.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EventSink from "./EventSink.ts";
 import * as EventStore from "./EventStore.ts";
@@ -749,6 +763,8 @@ function layerTest(input: {
   readonly portDiscoveryLayer?: Layer.Layer<PortScanner.PortDiscovery>;
   readonly commandOutputLayer?: Layer.Layer<CommandOutputHub.CommandOutputHub>;
   readonly toolCallSweepGate?: ToolCallSweepGate;
+  // A real adapter in place of the fake one.
+  readonly adapter?: ProviderAdapter.ProviderAdapter["Service"];
 }) {
   const layerConfiguredEventSink =
     input.flakyReleaseWrites !== undefined
@@ -767,7 +783,7 @@ function layerTest(input: {
               : input.pauseReleaseStatusWrite !== undefined
                 ? layerPausingReleaseStatusEventSink(input.pauseReleaseStatusWrite)
                 : layerTestEventSink;
-  const layerRegistry = Layer.unwrap(
+  const layerFakeRegistry = Layer.unwrap(
     makeProviderAdapter(input.state, {
       failEventStream: input.failEventStream ?? false,
       ...(input.normalizeThreadLoadModelSelection === undefined
@@ -826,6 +842,10 @@ function layerTest(input: {
       ),
     ),
   );
+  const layerRegistry =
+    input.adapter === undefined
+      ? layerFakeRegistry
+      : ProviderAdapterRegistry.layerSingle(input.adapter);
   const layerConfiguredMcpRegistry =
     input.pauseResolve === undefined
       ? layerTestMcpRegistry
@@ -3716,4 +3736,203 @@ it.effect("ProviderSessionManagerV2 sends the feedback mode with every turn it s
       Effect.scoped,
     );
   }),
+);
+
+const DEFAULT_CODEX_SETTINGS = Schema.decodeSync(CodexSettings)({});
+
+/** A Codex adapter on a fake app-server, its session opened by the session manager. */
+const withManagedCodex = <A, E, R>(
+  scenario: string,
+  onRequest: NonNullable<FakeCodexClientOptions["onRequest"]>,
+  use: (context: {
+    readonly harness: Effect.Success<ReturnType<typeof AdapterHarness.open>>;
+    readonly manager: ProviderSessionManager.ProviderSessionManagerV2["Service"];
+    readonly controller: FakeCodexClientController;
+    readonly threadId: ThreadId;
+    readonly providerSessionId: ProviderSessionId;
+  }) => Effect.Effect<A, E, R>,
+) =>
+  Effect.gen(function* () {
+    const fake = yield* makeFakeCodexClient({ onRequest });
+    const serverConfig = yield* ProviderReplayHarness.makeReplayServerConfig(scenario).pipe(
+      Effect.orDie,
+    );
+    const adapter = yield* CodexAdapter.makeCodexAdapter({
+      instanceId: modelSelection.instanceId,
+      settings: DEFAULT_CODEX_SETTINGS,
+      environment: {},
+      clientFactory: { open: () => Effect.succeed(fake.client) },
+      digest: yield* Digest.Digest,
+      fileSystem: yield* FileSystem.FileSystem,
+      idAllocator: yield* IdAllocator.IdAllocatorV2,
+      serverConfig,
+      sampleUsage: yield* CodexSampleUsage.CodexSampleUsage.pipe(
+        Effect.provide(CodexSampleUsage.layer),
+        Effect.provideService(ServerConfig, serverConfig),
+      ),
+      continuationRequests: { offer: () => Effect.void },
+      watchCommandStops: () => Effect.void,
+    });
+
+    return yield* Effect.gen(function* () {
+      const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+      const eventSink = yield* EventSink.EventSinkV2;
+      const idAllocator = yield* IdAllocator.IdAllocatorV2;
+      const threadId = ThreadId.make("thread-provider-session-manager-codex");
+      const providerSessionId = idAllocator.derive.providerSession({
+        providerInstanceId: modelSelection.instanceId,
+      });
+      const now = yield* DateTime.now;
+      yield* eventSink.write({
+        events: [yield* makeThreadCreatedEvent({ idAllocator, threadId, now })],
+      });
+      const harness = yield* AdapterHarness.open(
+        {
+          ...adapter,
+          openSession: (input) =>
+            manager
+              .open({
+                threadId: input.threadId,
+                providerSessionId: input.providerSessionId,
+                modelSelection: input.modelSelection,
+                runtimePolicy: input.runtimePolicy,
+              })
+              .pipe(Effect.orDie),
+        },
+        { threadId, providerSessionId, modelSelection, runtimePolicy },
+      );
+      return yield* use({
+        harness,
+        manager,
+        controller: fake.controller,
+        threadId,
+        providerSessionId,
+      });
+    }).pipe(Effect.provide(layerTest({ state: yield* Ref.make(emptyState), adapter })));
+  }).pipe(
+    Effect.scoped,
+    Effect.provide(Layer.merge(AdapterHarness.testLayer(), ServerSettings.layerTest())),
+  );
+
+// Codex queues a thread's requests, and the manager reloads a thread whose start failed.
+it.effect("reloads a Codex thread only once its stopped turn/start is answered", () =>
+  Effect.gen(function* () {
+    const sent = yield* Deferred.make<void>();
+    const answer = yield* Deferred.make<void>();
+    const queue = yield* Semaphore.make(1);
+    let turnStarts = 0;
+    yield* withManagedCodex(
+      "manager-stopped-start-reload",
+      (method, _params, _controller, fallback) => {
+        if (method === "turn/start" && (turnStarts += 1) === 1) {
+          return queue.withPermits(1)(
+            Deferred.succeed(sent, undefined).pipe(
+              Effect.andThen(Deferred.await(answer)),
+              Effect.andThen(fallback()),
+            ),
+          );
+        }
+        return method === "thread/resume" ? queue.withPermits(1)(fallback()) : fallback();
+      },
+      ({ harness, controller, threadId }) =>
+        Effect.gen(function* () {
+          const resumes = () =>
+            controller.requests().filter(({ method }) => method === "thread/resume").length;
+          const thread = yield* harness.ensureThread({ threadId, modelSelection, runtimePolicy });
+          const starting = yield* thread
+            .startTurn("Run a command.")
+            .pipe(Effect.forkChild({ startImmediately: true }));
+          yield* Deferred.await(sent);
+          yield* Fiber.interrupt(starting);
+
+          const reload = yield* harness.session
+            .resumeThread({ providerThread: thread.currentProviderThread() })
+            .pipe(Effect.exit, Effect.forkChild({ startImmediately: true }));
+          yield* TestClock.adjust("5 minutes");
+          assert.equal(resumes(), 0);
+          yield* Deferred.succeed(answer, undefined);
+          assert.isTrue(Exit.isSuccess(yield* Fiber.join(reload)));
+          // The manager had forgotten the load, so the reload reached Codex.
+          assert.equal(resumes(), 1);
+          yield* thread.turn("Again");
+        }),
+    );
+  }),
+);
+
+// Codex has not reported a stopped turn's end: it answered the interrupt, or nothing at all.
+it.effect.each(["answered", "unanswered"] as const)(
+  "recovers a Codex thread whose stopped turn never ends, its interrupt %s",
+  (interrupt) =>
+    Effect.gen(function* () {
+      const sent = yield* Deferred.make<void>();
+      const answer = yield* Deferred.make<void>();
+      const interrupted = yield* Deferred.make<void>();
+      let turnStarts = 0;
+      yield* withManagedCodex(
+        `manager-orphan-${interrupt}`,
+        (method, _params, controller, fallback) => {
+          if (method === "turn/start" && (turnStarts += 1) === 1) {
+            return Deferred.succeed(sent, undefined).pipe(
+              Effect.andThen(Deferred.await(answer)),
+              Effect.as({
+                turn: {
+                  id: "slow-turn",
+                  items: [],
+                  itemsView: "notLoaded",
+                  status: "inProgress",
+                  error: null,
+                  startedAt: 1,
+                  completedAt: null,
+                  durationMs: null,
+                },
+              }),
+            );
+          }
+          if (method === "turn/interrupt") {
+            return Deferred.succeed(interrupted, undefined).pipe(
+              Effect.andThen(interrupt === "answered" ? Effect.succeed({}) : Effect.never),
+            );
+          }
+          if (method === "thread/unsubscribe") {
+            const { threadId } = _params as { readonly threadId: string };
+            return controller
+              .schedule(controller.emitNotification("thread/closed", { threadId }))
+              .pipe(Effect.andThen(fallback()));
+          }
+          return fallback();
+        },
+        ({ harness, manager, threadId, providerSessionId }) =>
+          Effect.gen(function* () {
+            const thread = yield* harness.ensureThread({ threadId, modelSelection, runtimePolicy });
+            const starting = yield* thread
+              .startTurn("Run a command.")
+              .pipe(Effect.forkChild({ startImmediately: true }));
+            yield* Deferred.await(sent);
+            yield* Fiber.interrupt(starting);
+            yield* Deferred.succeed(answer, undefined);
+            yield* Deferred.await(interrupted);
+            yield* TestClock.adjust("1 second");
+            if (interrupt === "answered") {
+              const next = yield* thread
+                .turn("Again")
+                .pipe(Effect.forkChild({ startImmediately: true }));
+              yield* TestClock.adjust("150 seconds");
+              assert.equal((yield* Fiber.join(next)).terminal.status, "completed");
+              return;
+            }
+            // The manager allows an unload 10 seconds, so a handoff must not wait that long.
+            const detach = yield* manager
+              .detach({
+                providerSessionId,
+                threadId,
+                handoffProviderThread: thread.currentProviderThread(),
+              })
+              .pipe(Effect.exit, Effect.forkChild({ startImmediately: true }));
+            yield* TestClock.adjust("3 seconds");
+            assert.isDefined(detach.pollUnsafe());
+            assert.isTrue(Exit.isSuccess(yield* Fiber.join(detach)));
+          }),
+      );
+    }),
 );

@@ -5,6 +5,22 @@ import * as Effect from "effect/Effect";
 
 type CodexRevertClient = Pick<CodexClient.CodexAppServerClient["Service"], "request">;
 
+/** What the holder adds when it stops waiting for Codex. */
+type HoldError = { readonly _tag: string; readonly message: string };
+
+/** Wraps the requests Codex queues on the thread, so one its caller leaves holds the later ones. */
+type HoldThreadQueue = (
+  method: "thread/read" | "thread/revert",
+) => <A, E, R>(request: Effect.Effect<A, E, R>) => Effect.Effect<A, E | HoldError, R>;
+
+const holding =
+  (hold: HoldThreadQueue | undefined) =>
+  <A, E, R>(
+    method: "thread/read" | "thread/revert",
+    request: Effect.Effect<A, E, R>,
+  ): Effect.Effect<A, E | HoldError, R> =>
+    hold === undefined ? request : hold(method)(request);
+
 const repeatedCursorError = () =>
   CodexErrors.CodexAppServerRequestError.internalError(
     "Thread history pagination repeated a cursor.",
@@ -16,7 +32,9 @@ export const revertCodexThread = Effect.fn("revertCodexThread")(function* (
   client: CodexRevertClient,
   threadId: string,
   numTurns: number,
+  hold?: HoldThreadQueue,
 ) {
+  const held = holding(hold);
   let remaining = numTurns;
   let beforeTurnId: string | undefined;
   let cursor: string | null = null;
@@ -42,8 +60,8 @@ export const revertCodexThread = Effect.fn("revertCodexThread")(function* (
   }
 
   return beforeTurnId === undefined
-    ? yield* client.request("thread/read", { threadId, includeTurns: false })
-    : yield* client.request("thread/revert", { threadId, beforeTurnId });
+    ? yield* held("thread/read", client.request("thread/read", { threadId, includeTurns: false }))
+    : yield* held("thread/revert", client.request("thread/revert", { threadId, beforeTurnId }));
 });
 
 /**
@@ -55,7 +73,9 @@ export const revertCodexThreadAfterTurn = Effect.fn("revertCodexThreadAfterTurn"
   threadId: string,
   keptTurnId: string,
   expectedRevertedTurns: number,
+  hold?: HoldThreadQueue,
 ) {
+  const held = holding(hold);
   let oldestRevertedTurnId: string | undefined;
   let cursor: string | null = null;
   const visited = new Set<string | null>();
@@ -74,11 +94,14 @@ export const revertCodexThreadAfterTurn = Effect.fn("revertCodexThreadAfterTurn"
     for (const turn of page.data) {
       if (turn.id === keptTurnId) {
         return oldestRevertedTurnId === undefined
-          ? yield* client.request("thread/read", { threadId, includeTurns: false })
-          : yield* client.request("thread/revert", {
-              threadId,
-              beforeTurnId: oldestRevertedTurnId,
-            });
+          ? yield* held(
+              "thread/read",
+              client.request("thread/read", { threadId, includeTurns: false }),
+            )
+          : yield* held(
+              "thread/revert",
+              client.request("thread/revert", { threadId, beforeTurnId: oldestRevertedTurnId }),
+            );
       }
       oldestRevertedTurnId = turn.id;
     }
@@ -95,7 +118,13 @@ export const revertCodexThreadAfterTurn = Effect.fn("revertCodexThreadAfterTurn"
 
 /** Rewind from the oldest recorded T3 turn still present in Codex's history. */
 export const revertCodexThreadFromKnownTurns = Effect.fn("revertCodexThreadFromKnownTurns")(
-  function* (client: CodexRevertClient, threadId: string, nativeTurnIds: ReadonlyArray<string>) {
+  function* (
+    client: CodexRevertClient,
+    threadId: string,
+    nativeTurnIds: ReadonlyArray<string>,
+    hold?: HoldThreadQueue,
+  ) {
+    const held = holding(hold);
     const remaining = new Set(nativeTurnIds);
     let beforeTurnId: string | undefined;
     let cursor: string | null = null;
@@ -121,7 +150,7 @@ export const revertCodexThreadFromKnownTurns = Effect.fn("revertCodexThreadFromK
     }
 
     return beforeTurnId === undefined
-      ? yield* client.request("thread/read", { threadId, includeTurns: false })
-      : yield* client.request("thread/revert", { threadId, beforeTurnId });
+      ? yield* held("thread/read", client.request("thread/read", { threadId, includeTurns: false }))
+      : yield* held("thread/revert", client.request("thread/revert", { threadId, beforeTurnId }));
   },
 );

@@ -41,6 +41,20 @@ export interface CodexAppServerIncomingRequest {
   readonly params?: unknown;
 }
 
+/**
+ * "Server overloaded; retry later." Codex's transport answers this when its queue is full, also
+ * while the rest of the app-server is stuck.
+ */
+export const CODEX_OVERLOADED_ERROR_CODE = -32001;
+
+/** What the reader has taken from the app-server, to tell a busy connection from a hung one. */
+export interface CodexAppServerInbound {
+  /** JSON-RPC messages read so far, without the overload refusals the transport sends by itself. */
+  readonly messages: number;
+  /** The notification whose handler the reader is waiting on, which stops it reading more. */
+  readonly handling: string | undefined;
+}
+
 export interface CodexAppServerPatchedProtocolOptions {
   readonly stdio: Stdio.Stdio;
   readonly terminationError?: Effect.Effect<CodexError.CodexAppServerError>;
@@ -61,6 +75,9 @@ export interface CodexAppServerPatchedProtocolOptions {
 export interface CodexAppServerPatchedProtocol {
   readonly incomingNotifications: Stream.Stream<CodexAppServerIncomingNotification>;
   readonly incomingRequests: Stream.Stream<CodexAppServerIncomingRequest>;
+  readonly inbound: Effect.Effect<CodexAppServerInbound>;
+  /** True once the end is noticed, before pending requests fail, so no caller sends another. */
+  readonly terminated: Effect.Effect<boolean>;
   readonly request: (
     method: string,
     payload?: unknown,
@@ -187,6 +204,8 @@ export const makeCodexAppServerPatchedProtocol = Effect.fn("makeCodexAppServerPa
     const remainder: Array<string> = [];
     let remainderBytes = 0;
     let consecutiveStrayLines = 0;
+    let incomingMessages = 0;
+    let handlingMethod: string | undefined;
     const terminationHandled = yield* Ref.make(false);
     const terminationFailure = yield* Ref.make(Option.none<CodexError.CodexAppServerError>());
     const terminationSignal = yield* Deferred.make<void>();
@@ -472,14 +491,20 @@ export const makeCodexAppServerPatchedProtocol = Effect.fn("makeCodexAppServerPa
       // Notifications carry no id and responses no method, so only requests can match twice.
       if (isIncomingNotification(value)) {
         consecutiveStrayLines = 0;
-        return yield* handleNotification(value);
+        incomingMessages += 1;
+        handlingMethod = value.method;
+        yield* handleNotification(value);
+        handlingMethod = undefined;
+        return;
       }
       if (isIncomingRequest(value)) {
         consecutiveStrayLines = 0;
+        incomingMessages += 1;
         return yield* handleRequest(value);
       }
       if (isIncomingResponse(value)) {
         consecutiveStrayLines = 0;
+        if (value.error?.code !== CODEX_OVERLOADED_ERROR_CODE) incomingMessages += 1;
         return yield* handleResponse(value);
       }
       return yield* skipStrayLine(
@@ -613,6 +638,8 @@ export const makeCodexAppServerPatchedProtocol = Effect.fn("makeCodexAppServerPa
     return {
       incomingNotifications: Stream.fromQueue(incomingNotifications),
       incomingRequests: Stream.fromQueue(incomingRequests),
+      inbound: Effect.sync(() => ({ messages: incomingMessages, handling: handlingMethod })),
+      terminated: Ref.get(terminationHandled),
       request,
       notify,
       respond,

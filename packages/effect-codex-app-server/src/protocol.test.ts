@@ -1,5 +1,6 @@
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Logger from "effect/Logger";
 import * as PlatformError from "effect/PlatformError";
@@ -363,6 +364,39 @@ it.layer(NodeServices.layer)("effect-codex-app-server protocol", (it) => {
     }),
   );
 
+  it.effect("counts messages read and names the notification it is waiting on", () =>
+    Effect.gen(function* () {
+      const { stdio, input, output } = yield* makeInMemoryStdio();
+      const started = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+      const finished = yield* Deferred.make<void>();
+      const transport = yield* CodexProtocol.makeCodexAppServerPatchedProtocol({
+        stdio,
+        onNotification: (notification) =>
+          notification.method === "x/slow"
+            ? Deferred.succeed(started, undefined).pipe(Effect.andThen(Deferred.await(release)))
+            : Deferred.succeed(finished, undefined).pipe(Effect.asVoid),
+        onRequest: () => Effect.succeed({}),
+      });
+      yield* Queue.offer(
+        input,
+        encoder.encode('not json\n{"method":"x/slow"}\n{"method":"x/next"}\n'),
+      );
+
+      yield* Deferred.await(started);
+      assert.deepEqual(yield* transport.inbound, { messages: 1, handling: "x/slow" });
+
+      yield* Deferred.succeed(release, undefined);
+      yield* Deferred.await(finished);
+      assert.equal((yield* transport.inbound).messages, 2);
+
+      // The reply to a request is written once the notifications before it are handled.
+      yield* Queue.offer(input, encoder.encode('{"id":9,"method":"x/ask","params":{}}\n'));
+      yield* Queue.take(output);
+      assert.deepEqual(yield* transport.inbound, { messages: 3, handling: undefined });
+    }),
+  );
+
   it.effect("keeps processing protocol messages while an approval is pending", () =>
     Effect.gen(function* () {
       const { stdio, input, output } = yield* makeInMemoryStdio();
@@ -394,6 +428,19 @@ it.layer(NodeServices.layer)("effect-codex-app-server protocol", (it) => {
       yield* Deferred.await(approvalStarted);
       yield* Deferred.await(notificationReceived);
       assert.deepEqual(yield* Fiber.join(pendingRequest), { threadId: "thread-1" });
+      // A response counts too: it is what shows that a quiet app-server still answers.
+      assert.equal((yield* transport.inbound).messages, 3);
+
+      const refused = yield* transport
+        .request("thread/loaded/list")
+        .pipe(Effect.exit, Effect.forkScoped);
+      yield* Queue.take(output);
+      yield* Queue.offer(
+        input,
+        encodeJsonl({ id: 2, error: { code: -32001, message: "Server overloaded; retry later." } }),
+      );
+      assert.isTrue(Exit.isFailure(yield* Fiber.join(refused)));
+      assert.equal((yield* transport.inbound).messages, 3);
 
       yield* Deferred.succeed(approvalDecision, { decision: "accept" });
       assert.deepEqual(yield* decodeJson(yield* Queue.take(output)), {
@@ -485,6 +532,20 @@ it.layer(NodeServices.layer)("effect-codex-app-server protocol", (it) => {
         id: 33,
         result: { decision: "accept" },
       });
+    }),
+  );
+
+  // Codex has no cancel, so a request given up on stays with it.
+  it.effect("sends nothing when the caller of a pending request is interrupted", () =>
+    Effect.gen(function* () {
+      const { stdio, output } = yield* makeInMemoryStdio();
+      const transport = yield* CodexProtocol.makeCodexAppServerPatchedProtocol({ stdio });
+      const sent = Queue.take(output).pipe(Effect.flatMap(decodeJson));
+      const first = yield* transport.request("thread/loaded/list", {}).pipe(Effect.forkScoped);
+      assert.deepInclude(yield* sent, { method: "thread/loaded/list" });
+      yield* Fiber.interrupt(first);
+      yield* transport.request("thread/read", {}).pipe(Effect.forkScoped);
+      assert.deepInclude(yield* sent, { method: "thread/read" });
     }),
   );
 
@@ -706,13 +767,40 @@ it.layer(NodeServices.layer)("effect-codex-app-server protocol", (it) => {
         terminationError: Effect.succeed(exitError),
       });
 
-      const failure = yield* transport.request("initialize", {}).pipe(
-        Effect.match({
-          onFailure: (error) => error,
-          onSuccess: () => assert.fail("Expected the exited process to fail the request"),
+      assert.isFalse(yield* transport.terminated);
+      const terminated = yield* transport.request("initialize", {}).pipe(
+        Effect.matchEffect({
+          onFailure: (error) => {
+            assert.strictEqual(error, exitError);
+            return transport.terminated;
+          },
+          onSuccess: () => Effect.die("Expected the exited process to fail the request"),
         }),
       );
-      assert.strictEqual(failure, exitError);
+      assert.isTrue(terminated);
+    }),
+  );
+
+  it.effect("reports the end of its input while it still waits for the exit status", () =>
+    Effect.gen(function* () {
+      const { stdio, input } = yield* makeInMemoryStdio();
+      const exitError = new CodexError.CodexAppServerProcessExitedError({ code: 17 });
+      const asked = yield* Deferred.make<void>();
+      const ended = yield* Deferred.make<CodexError.CodexAppServerError>();
+      const transport = yield* CodexProtocol.makeCodexAppServerPatchedProtocol({
+        stdio,
+        terminationError: Deferred.succeed(asked, undefined).pipe(
+          Effect.andThen(Effect.sleep("100 millis")),
+          Effect.as(exitError),
+        ),
+        onTermination: (error) => Deferred.succeed(ended, error).pipe(Effect.asVoid),
+      });
+      yield* Queue.end(input);
+      yield* Deferred.await(asked);
+      assert.isFalse(yield* Deferred.isDone(ended));
+      assert.isTrue(yield* transport.terminated);
+      yield* TestClock.adjust("100 millis");
+      assert.strictEqual(yield* Deferred.await(ended), exitError);
     }),
   );
 });

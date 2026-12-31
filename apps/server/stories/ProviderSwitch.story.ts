@@ -2,6 +2,7 @@ import { assert, describe, it } from "@effect/vitest";
 import { ScheduledTaskId, type ThreadId } from "@t3tools/contracts/baseSchemas";
 import { ChatAttachmentId, ChatFileAttachment } from "@t3tools/contracts/chatAttachment";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import type { ProviderEventBuilder } from "../testkit/story/ProviderEvents.ts";
 import { Provider, Story, Thread } from "../testkit/story/Story.ts";
 import * as Effect from "effect/Effect";
@@ -201,6 +202,58 @@ describe("Spec: Provider Switch & Context Handoff", () => {
       Story.runs(t1, ["completed", "completed", "completed"]),
     );
   });
+
+  it.effect.each(["refused", "stopped"] as const)(
+    "sends history that was %s before Codex got it with the next message, in the same thread",
+    (how) => {
+      const t1 = Thread.ref("unsent-history");
+      const injects = Story.call(codex.injectHistory, {
+        threadId: t1,
+        nativeThreadId: `native:codex:${t1}`,
+        text: /patch cache\.ts/,
+      });
+      return Story.make({
+        name: "unsent-history",
+        defaultModel: codexModel,
+        providers: {
+          codex: { driver: "codex", scriptInjectHistory: true },
+          claude: { driver: "claudeAgent" },
+        },
+      })(
+        Story.runningTurn(t1, "investigate memory leak"),
+        Story.emit(Provider.turnCompleted(t1)),
+        Story.when(Thread.switchProvider(t1, claudeModel)),
+        Story.when(Thread.send(t1, "patch cache.ts")),
+        Story.call(codex.unloadThread, { threadId: t1 }),
+        Story.succeed(codex.unloadThread),
+        Story.turnStarts(t1, /patch cache\.ts/, { provider: claude }),
+        Story.emit(Provider.turnCompleted(t1)),
+
+        Story.when(Thread.switchProvider(t1, codexModel)),
+        Story.when(Thread.send(t1, "verify patch")),
+        Story.call(claude.unloadThread, { threadId: t1 }),
+        Story.succeed(claude.unloadThread),
+        injects,
+        how === "stopped"
+          ? Story.when(Thread.stop(t1))
+          : Story.fail(
+              codex.injectHistory,
+              ({ driver }) =>
+                new ProviderAdapter.ProviderAdapterProtocolError({
+                  driver,
+                  detail: "Failed to inject historical context",
+                  cause: { _tag: "CodexRequestNotSentError", message: "Not sent." },
+                }),
+            ),
+        Story.runs(t1, ["completed", "completed", how === "stopped" ? "interrupted" : "failed"]),
+
+        Story.when(Thread.send(t1, "try again")),
+        injects,
+        Story.succeed(codex.injectHistory),
+        Story.turnStarts(t1, "try again", { provider: codex }),
+      );
+    },
+  );
 
   it.effect(
     "[#64439] the handoff ends its sources with the model used right before the switch",

@@ -36,6 +36,8 @@ export interface StoryProviderConfig {
   readonly scriptEnsureThread?: boolean;
   readonly scriptResumeThread?: boolean;
   readonly supportsResumeTurn?: boolean;
+  /** Sessions take history on its own; answering the call accepts it. */
+  readonly scriptInjectHistory?: boolean;
   readonly reportsSteerAcceptance?: boolean;
   readonly prefersMessageReferences?: boolean;
   readonly backgroundTasksEndWithProcess?: true;
@@ -228,6 +230,24 @@ export const make = (input: {
           }
           return providerThread;
         }),
+        ...(input.config.scriptInjectHistory
+          ? {
+              injectHistory: Effect.fn("Story.StubAdapter.injectHistory")(function* ({
+                providerThread,
+                messages,
+                context,
+              }: Parameters<
+                NonNullable<ProviderAdapter.ProviderAdapterSessionRuntime["injectHistory"]>
+              >[0]) {
+                yield* calls.suspend("injectHistory", {
+                  ...threadOf(providerThread),
+                  text: [context, ...messages.map((message) => message.text)].join("\n"),
+                  nativeThreadId: providerThread.nativeThreadRef?.nativeId ?? undefined,
+                });
+                return true;
+              }),
+            }
+          : {}),
         ...(input.config.supportsResumeTurn
           ? {
               resumeTurn: Effect.fn("Story.StubAdapter.resumeTurn")(function* (
