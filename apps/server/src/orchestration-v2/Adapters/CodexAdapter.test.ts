@@ -3817,6 +3817,64 @@ describe("CodexAdapter session lifecycle & initialize", () => {
     }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
   );
 
+  // Its caller may never leave, and the session must not stay busy for good on its account.
+  it.effect.each([
+    "turn/steer",
+    "thread/settings/update",
+    "thread/read",
+    "thread/inject_items",
+  ] as const)("lets the session go idle while a %s is still waited for", (held) =>
+    Effect.gen(function* () {
+      const { harness, thread, controller, nativeThreadId, hasPendingBackgroundWork } =
+        yield* openCodexHarness({
+          scenario: `idle-behind-${held.replaceAll("/", "-")}`,
+          client: {
+            ...(held === "turn/steer" ? { onTurnStart: () => Effect.void } : {}),
+            onRequest: (method, _params, _ctrl, fallback) =>
+              method === held ? Effect.never : fallback(),
+          },
+        });
+      const turn =
+        held === "turn/steer"
+          ? yield* thread.startTurn("Run a command.")
+          : (yield* thread.turn("Finish.")).turn;
+      yield* TestClock.adjust("1 second");
+      const providerThread = thread.currentProviderThread();
+      const calls = {
+        "turn/steer": () => Effect.asVoid(turn.steer("Hurry up.")),
+        "thread/settings/update": () =>
+          harness.session.applyModelSelection!({
+            providerThread,
+            modelSelection: {
+              ...CODEX_TEST_MODEL_SELECTION,
+              options: [{ id: "serviceTier", value: "fast" }],
+            },
+          }),
+        "thread/read": () => Effect.asVoid(harness.session.readThreadSnapshot({ providerThread })),
+        "thread/inject_items": () =>
+          Effect.asVoid(
+            harness.session.injectHistory!({ providerThread, context: "History", messages: [] }),
+          ),
+      };
+      const caller = yield* calls[held]().pipe(
+        Effect.exit,
+        Effect.forkChild({ startImmediately: true }),
+      );
+      yield* TestClock.adjust("1 second");
+      assert.isTrue(yield* hasPendingBackgroundWork);
+      if (held === "turn/steer") {
+        yield* controller.completeTurn({
+          threadId: nativeThreadId(),
+          turnId: "fake-codex-turn-1",
+          status: "completed",
+        });
+      }
+      yield* passBusyTime(controller, 900);
+      assert.isFalse(yield* hasPendingBackgroundWork);
+      assert.isUndefined(caller.pollUnsafe());
+    }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
+  );
+
   it.effect("stops watching a stopped turn/start once its thread is unloaded", () =>
     Effect.gen(function* () {
       const { stuck, onRequest } = makeStuckStarts();

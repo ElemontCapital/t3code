@@ -3077,8 +3077,8 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
             const { silent, stuck, handling } = yield* watchAppServer;
             marker.stall();
             stuckWindows = stuck ? stuckWindows + 1 : 0;
-            const overdue =
-              !readOnly && window >= windowsPastLimit && (!callerWaits || callerStopped());
+            const pastLimit = !readOnly && window >= windowsPastLimit;
+            const overdue = pastLimit && (!callerWaits || callerStopped());
             const retire =
               silent ||
               stuckWindows >= CODEX_APP_SERVER_STUCK_HANDLER_WINDOWS ||
@@ -3104,9 +3104,9 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                 handling,
               });
             }
-            // Nobody waits for it, so it no longer keeps the session from being idle. Renames
-            // still wait for its answer.
-            if (!retire && overdue && callerStopped()) yield* release;
+            // Past the limit a request nobody waits for, or whose caller has no limit, no longer
+            // keeps the session from being idle. Renames still wait for its answer.
+            if (!retire && pastLimit && (callerWaits || callerStopped())) yield* release;
             if (!retire && !readOnly && !(overdue && !callerStopped())) continue;
             if (!retire && !readOnly && expire !== undefined) {
               yield* release;
